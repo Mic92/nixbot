@@ -44,6 +44,8 @@ let
       eval_max_memory_size = cfg.evalMaxMemorySize;
       eval_worker_count = cfg.evalWorkerCount;
       eval_concurrency = cfg.evalConcurrency;
+      eval_command = cfg.evalCommand;
+      eval_writable_paths = cfg.evalWritablePaths;
       build_concurrency = cfg.buildConcurrency;
       build_store =
         if cfg.buildStore.url == null then
@@ -396,6 +398,32 @@ in
       type = lib.types.nullOr lib.types.int;
       default = null;
       description = "Number of nix-eval-jobs worker processes; null uses the core count.";
+    };
+
+    evalCommand = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "nix-eval-jobs" ];
+      example = lib.literalExpression ''
+        [ "''${pkgs.iets}/bin/nix-eval-jobs" "--cache-dir" "/var/lib/nixbot/eval-cache" ]
+      '';
+      description = ''
+        Evaluator argv prefix, including its own flags. It must accept
+        nix-eval-jobs's flags and print its JSON lines.
+      '';
+    };
+
+    evalWritablePaths = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      example = [ "/var/lib/nixbot/eval-cache" ];
+      description = ''
+        Directories writable in the evaluation sandbox, for an evaluator
+        with a persistent cache.
+
+        They are shared by all projects, including pull requests from
+        outside contributors. Only use this with an evaluator that keeps
+        them out of reach of the evaluated code.
+      '';
     };
 
     showTrace = lib.mkOption {
