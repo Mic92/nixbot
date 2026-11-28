@@ -36,6 +36,8 @@ DO NOTHING;
 -- dependency settled; the runner then decides between run and skip.
 -- A pull request based on a lower-numbered PR's head branch waits for
 -- that PR's queued or running change items, so a stack builds bottom-up.
+-- It also waits 10 seconds after it arrives: a restack's webhooks land
+-- in any order, and the hold only sees a base PR that is already queued.
 UPDATE work_queue SET status = 'running', claimed_at = now()
 WHERE id = (
     SELECT id FROM work_queue w
@@ -57,21 +59,28 @@ WHERE id = (
           AND e.name = w.payload->>'name'
           AND d.status IN ('pending', 'running')
       ))
-      AND NOT EXISTS (
-        SELECT 1 FROM work_queue b
-        WHERE b.kind = 'change' AND w.kind = 'change'
-          AND b.status IN ('pending', 'running')
-          AND b.payload->>'forge' = w.payload->>'forge'
-          AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
-          AND (b.payload->>'head_in_base_repo')::boolean
-          AND b.payload->>'head_ref' = w.payload->>'branch'
-          AND (b.payload->>'pr_number')::int < (w.payload->>'pr_number')::int
-          AND NOT EXISTS (
-            SELECT 1 FROM projects j
-            WHERE j.forge = w.payload->>'forge'
-              AND j.forge_repo_id = w.payload->>'forge_repo_id'
-              AND j.default_branch = w.payload->>'branch'
+      AND NOT (
+        w.kind = 'change'
+        AND w.payload->>'pr_number' IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM projects j
+          WHERE j.forge = w.payload->>'forge'
+            AND j.forge_repo_id = w.payload->>'forge_repo_id'
+            AND j.default_branch = w.payload->>'branch'
+        )
+        AND (
+          w.created_at > now() - interval '10 seconds'
+          OR EXISTS (
+            SELECT 1 FROM work_queue b
+            WHERE b.kind = 'change'
+              AND b.status IN ('pending', 'running')
+              AND b.payload->>'forge' = w.payload->>'forge'
+              AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
+              AND (b.payload->>'head_in_base_repo')::boolean
+              AND b.payload->>'head_ref' = w.payload->>'branch'
+              AND (b.payload->>'pr_number')::int < (w.payload->>'pr_number')::int
           )
+        )
       )
     ORDER BY w.created_at, w.id
     FOR UPDATE SKIP LOCKED
