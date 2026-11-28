@@ -1165,6 +1165,37 @@ async def test_eval_netrc_withheld_from_pr_with_instance_wide_creds(
     assert eval_runner.last_settings.netrc_file == netrc
 
 
+async def test_pr_push_its_branch_moved_past_is_not_built(
+    make_env: EnvFactory, upstream: Path
+) -> None:
+    """Pushes of one PR can pile up in the queue. Only the one that is
+    still the head of the PR's branch builds."""
+    base = git(upstream, "rev-parse", "main")
+    git(upstream, "checkout", "-b", "feature")
+    old = add_commit(upstream, "stale-old")
+    new = add_commit(upstream, "stale-new")
+    git(upstream, "checkout", "main")
+    orchestrator, reporter, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), FakeExecutor(), "stale-pr"
+    )
+
+    def push(sha: str) -> ChangeEvent:
+        return ChangeEvent(
+            repo=project,
+            branch="main",
+            commit_sha=sha,
+            pr_number=5,
+            base_sha=base,
+            head_ref="feature",
+        )
+
+    assert await orchestrator.handle_change_event(push(old)) is None
+    assert reporter.events == []
+    build = await orchestrator.handle_change_event(push(new))
+    assert build is not None
+    assert build.commit_sha == new
+
+
 async def test_eval_gcroots_dir_removed_after_build(
     run_event: EventRunner, tmp_path: Path, upstream: Path
 ) -> None:
