@@ -102,7 +102,8 @@ WHERE id = (
               AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
               AND (b.payload->>'head_in_base_repo')::boolean
               AND b.payload->>'head_ref' = w.payload->>'branch'
-              AND (b.payload->>'pr_number')::int < (w.payload->>'pr_number')::int
+              -- Bounds PRs based on each other, which would wait forever.
+              AND b.created_at > now() - interval '1 hour'
           )
         )
       )

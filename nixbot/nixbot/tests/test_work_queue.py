@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import random
 
 import asyncpg
 import pytest
@@ -113,6 +114,12 @@ async def _settle(pool: asyncpg.Pool) -> None:
     )
 
 
+async def _expire_holds(pool: asyncpg.Pool) -> None:
+    await pool.execute(
+        "UPDATE work_queue SET created_at = created_at - interval '1 hour'"
+    )
+
+
 async def _claim_prs(queue: WorkQueue) -> dict[int, int]:
     """Claim everything claimable: PR number -> work item id."""
     claimed = {}
@@ -164,10 +171,24 @@ async def test_claim_lets_a_restack_land_before_building_it(pool: asyncpg.Pool) 
     assert list(await _claim_prs(queue)) == [2]
 
 
+async def test_claim_holds_a_pr_on_a_higher_numbered_base(pool: asyncpg.Pool) -> None:
+    """A PR retargeted onto a newer PR's branch still waits for it."""
+    await insert_project(pool, forge_repo_id="stack")
+    queue = WorkQueue(pool)
+    await _enqueue_pr(queue, 9, "b10", "b9", "c9")
+    await _enqueue_pr(queue, 10, "main", "b10", "c10")
+    await _settle(pool)
+
+    bottom = await _claim_prs(queue)
+    assert list(bottom) == [10]
+    await queue.finish(bottom[10])
+    assert list(await _claim_prs(queue)) == [9]
+
+
 async def test_claim_holds_only_on_open_pr_branches(pool: asyncpg.Pool) -> None:
     """No hold on a fork's head, on the default branch (a main to
-    release PR), or on a base PR closed meanwhile. In a cycle the lower
-    PR number goes first."""
+    release PR), or on a base PR closed meanwhile. PRs based on each
+    other wait until the hold expires."""
     await insert_project(pool, forge_repo_id="stack")
     queue = WorkQueue(pool)
     await _enqueue_change(
@@ -193,6 +214,32 @@ async def test_claim_holds_only_on_open_pr_branches(pool: asyncpg.Pool) -> None:
     )
     await _settle(pool)
     claimed = await _claim_prs(queue)
-    assert list(claimed) == [1, 2, 3, 4, 5, 8]
-    await queue.finish(claimed[5])
-    assert list(await _claim_prs(queue)) == [6]
+    assert list(claimed) == [1, 2, 3, 4, 8]
+    await _expire_holds(pool)
+    assert list(await _claim_prs(queue)) == [5, 6]
+
+
+@pytest.mark.fuzz
+@pytest.mark.parametrize("seed", range(40))
+async def test_stacked_prs_always_drain(pool: asyncpg.Pool, seed: int) -> None:
+    """No set of queued PRs, whatever their bases, holds each other
+    forever."""
+    rng = random.Random(seed)  # noqa: S311
+    await insert_project(pool, forge_repo_id="stack")
+    queue = WorkQueue(pool)
+    heads = ["a", "b", "c", "d"]
+    for i in range(rng.randint(2, 8)):
+        number = rng.randint(1, len(heads))
+        head = heads[number - 1]
+        base = rng.choice([b for b in ["main", *heads] if b != head])
+        await _enqueue_pr(queue, number, base, head, f"c{i}")
+    await _settle(pool)
+    for _ in range(2):
+        while (item := await queue.claim_next()) is not None:
+            await queue.finish(item.id)
+        await _expire_holds(pool)
+    stuck = await pool.fetch(
+        "SELECT payload->>'pr_number' AS pr, payload->>'branch' AS base,"
+        " payload->>'head_ref' AS head FROM work_queue WHERE status = 'pending'"
+    )
+    assert [tuple(r) for r in stuck] == []

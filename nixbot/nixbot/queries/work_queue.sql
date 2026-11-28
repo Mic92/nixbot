@@ -34,8 +34,9 @@ DO NOTHING;
 -- a build's locked effects all finish before the next build's start.
 -- Effect items are additionally held back until every declared
 -- dependency settled; the runner then decides between run and skip.
--- A pull request based on a lower-numbered PR's head branch waits for
--- that PR's queued or running change items, so a stack builds bottom-up.
+-- A pull request based on another PR's head branch waits for that PR's
+-- queued or running change items up to an hour old, so a stack builds
+-- bottom-up.
 -- It also waits 10 seconds after it arrives: a restack's webhooks land
 -- in any order, and the hold only sees a base PR that is already queued.
 UPDATE work_queue SET status = 'running', claimed_at = now()
@@ -78,7 +79,8 @@ WHERE id = (
               AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
               AND (b.payload->>'head_in_base_repo')::boolean
               AND b.payload->>'head_ref' = w.payload->>'branch'
-              AND (b.payload->>'pr_number')::int < (w.payload->>'pr_number')::int
+              -- Bounds PRs based on each other, which would wait forever.
+              AND b.created_at > now() - interval '1 hour'
           )
         )
       )
