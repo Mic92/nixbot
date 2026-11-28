@@ -53,7 +53,7 @@ from .executor import (
     build_log_dir,
     effect_run_log_path,
 )
-from .gitrepo import MergeConflictError, pr_refspec
+from .gitrepo import GitError, MergeConflictError, pr_refspec
 from .repo_config import CONFIG_FILENAMES
 from .repo_config import BranchConfig as RepoBranchConfig
 from .web.logs import LogRegistry
@@ -287,6 +287,16 @@ class Orchestrator:
         if event.pr_number is not None:
             refspecs.append(pr_refspec(repo.forge, event.pr_number))
         await self.repos.fetch(repo.key, repo.clone_url, refspecs, credentials)
+        if event.head_ref is not None and await self._branch_moved_past(event):
+            logger.info(
+                "skipping pull request push its branch moved past",
+                extra={
+                    "repo": repo.name,
+                    "pr": event.pr_number,
+                    "commit": event.commit_sha,
+                },
+            )
+            return None
         try:
             worktree = await self.repos.checkout_for_build(
                 repo.key,
@@ -337,6 +347,19 @@ class Orchestrator:
             return build
         finally:
             await self.repos.remove_worktree(worktree)
+
+    async def _branch_moved_past(self, event: ChangeEvent) -> bool:
+        """Whether the PR's head branch no longer points at the event's
+        commit. Unlike the order events arrive in, the fetched branch
+        says which push is the newest, force-pushed or not."""
+        try:
+            head = await self.repos.rev_parse(
+                event.repo.key, f"refs/heads/{event.head_ref}"
+            )
+        except GitError:
+            # Branch deleted: the PR was closed or merged.
+            return False
+        return head != event.commit_sha
 
     async def _dispatch_build(  # noqa: PLR0913
         self,

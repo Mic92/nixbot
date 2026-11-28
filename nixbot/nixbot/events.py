@@ -43,6 +43,9 @@ class ChangeEvent:
     pr_number: int | None = None
     pr_author: str | None = None
     base_sha: str | None = None
+    # The PR's head branch when it lives in this repository, where its
+    # tip tells whether this is still the PR's newest push.
+    head_ref: str | None = None
     commit_message: str = ""
     # Who caused this event, forge qualified ("github:alice"). None
     # for polled changes.
