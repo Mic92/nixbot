@@ -503,6 +503,31 @@ def test_repo_refresh(harness: WebHarness) -> None:
     assert BACKEND.refreshes == 1
 
 
+def test_api_repo_refresh(harness: WebHarness) -> None:
+    store = harness.ctx.token_store
+    assert store is not None
+    before = BACKEND.refreshes
+    assert harness.post("/api/repos/refresh", origin="").status_code == 403
+    assert BACKEND.refreshes == before
+
+    # Any token holder may refresh, not only admins.
+    token = harness.run(store.create(ALICE, "refresh"))
+    response = harness.post(
+        "/api/repos/refresh",
+        origin="",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"action": "refresh"}
+    assert BACKEND.refreshes == before + 1
+
+    assert (
+        harness.post("/api/repos/refresh", ROOT, origin="http://evil").status_code
+        == 403
+    )
+    assert BACKEND.refreshes == before + 1
+
+
 def test_api_enable_disable(harness: WebHarness) -> None:
     assert (
         harness.post("/api/repos/github/acme/widget/disable", ALICE).status_code == 403

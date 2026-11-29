@@ -144,6 +144,9 @@ class NixbotClient:
     def repo(self, repo: RepoRef) -> dict:
         return self._json("GET", f"/api/repos/{repo}")
 
+    def refresh_repos(self) -> dict:
+        return self._json("POST", "/api/repos/refresh")
+
     def set_enabled(self, repo: RepoRef, *, enabled: bool) -> dict:
         action = "enable" if enabled else "disable"
         return self._json("POST", f"/api/repos/{repo}/{action}")

@@ -128,6 +128,13 @@ def test_repo_list_and_toggle(
     capsys.readouterr()
 
 
+def test_repo_refresh(api: NixbotClient, capsys: pytest.CaptureFixture[str]) -> None:
+    before = BACKEND.refreshes
+    assert run_cli(api, "repo", "refresh") == 0
+    assert BACKEND.refreshes == before + 1
+    assert "refresh" in capsys.readouterr().out
+
+
 def test_build_list_and_view(
     api: NixbotClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
