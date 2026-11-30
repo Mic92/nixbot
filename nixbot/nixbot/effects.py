@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from .config import Config
     from .events import RepoInfo
+    from .gitrepo import FetchCredentials
     from .repo_config import BranchConfig
 
     LogWrite = Callable[[bytes], Awaitable[None]]
@@ -112,10 +113,14 @@ def effects_context(  # noqa: PLR0913
     branch: str | None,
     git_token: str | None,
     task_token: str | None,
+    credentials: FetchCredentials | None,
     tag: str | None = None,
 ) -> EffectsContext:
     """Context with the service-level configuration filled in. Shared
-    by push and scheduled effect runs. A tag push has no branch."""
+    by push and scheduled effect runs. A tag push has no branch.
+    `credentials` give evaluation the netrc nix fetches with, e.g. the
+    flake's own Git LFS objects; unlike `git_token`, the effect never
+    sees them."""
     return EffectsContext(
         path=worktree_path,
         rev=rev,
@@ -132,6 +137,7 @@ def effects_context(  # noqa: PLR0913
         default_branch=info.default_branch,
         git_token=git_token,
         task_token=task_token,
+        netrc_file=credentials.netrc_file if credentials is not None else None,
         api_base_url=config.url,
         project_id=str(info.id),
         mountables_file=config.effects_mountables_file,

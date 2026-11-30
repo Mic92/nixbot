@@ -35,10 +35,14 @@ SCHEDULE = "schedule"
 
 
 def build_context(
-    o: Orchestrator, event: ChangeEvent, worktree_path: Path
+    o: Orchestrator,
+    event: ChangeEvent,
+    worktree_path: Path,
+    credentials: FetchCredentials | None,
 ) -> EffectsContext:
     """Context for evaluating and building only. The tree was already
-    evaluated by the build, and nothing runs, so no tokens or secrets."""
+    evaluated by the build, and nothing runs, so no tokens or secrets;
+    only the netrc nix fetches with."""
     return effects_context(
         o.config,
         event.repo,
@@ -47,6 +51,7 @@ def build_context(
         branch=event.branch,
         git_token=None,
         task_token=None,
+        credentials=credentials,
     )
 
 
@@ -75,16 +80,14 @@ async def record_eval_error(
 
 async def discover_checks(
     o: Orchestrator,
-    event: ChangeEvent,
     build: BuildRecord,
-    worktree_path: Path,
+    ctx: EffectsContext,
     gated_push_effects: list[str],
 ) -> list[str] | None:
-    """Names of the checks this build should run: all onEvent and
-    onSchedule effects of the built commit, plus the onPush effects that
-    are gated off on this ref and so would otherwise go untested. None if
-    the definitions do not evaluate."""
-    ctx = build_context(o, event, worktree_path)
+    """Names of the checks this build should run, as `ctx` evaluates
+    them: all onEvent and onSchedule effects of the built commit, plus the
+    onPush effects that are gated off on this ref and so would otherwise
+    go untested. None if the definitions do not evaluate."""
     try:
         listing = await o.effects.list_all_event_effects(ctx)
         schedules = await o.effects.list_scheduled_effects(ctx)
@@ -159,7 +162,7 @@ async def run_check_item(
                 event,
                 worktree_path,
             ):
-                ctx = build_context(o, event, worktree_path)
+                ctx = build_context(o, event, worktree_path, credentials)
                 ctx.log = writer.write
                 await _check(o, ctx, name)
                 success = True

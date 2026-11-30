@@ -137,6 +137,7 @@ class EventListingCache:
                 branch=info.default_branch,
                 git_token=None,
                 task_token=None,
+                credentials=credentials,
             )
             try:
                 return EventListing(
@@ -360,6 +361,7 @@ async def _list_tag_effects(  # noqa: PLR0913
             tag=tag,
             git_token=None,
             task_token=None,
+            credentials=credentials,
         )
         try:
             listing = await s.orchestrator.effects.list_effects(ctx)

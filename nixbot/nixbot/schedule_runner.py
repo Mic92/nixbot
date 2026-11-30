@@ -179,6 +179,7 @@ async def _run_scheduled_inner(
                 branch=info.default_branch,
                 git_token=credentials.token if credentials is not None else None,
                 task_token=task_token,
+                credentials=credentials,
             )
             ctx.effect_checkout = checkout
             ctx.bind_id_token_audiences = partial(

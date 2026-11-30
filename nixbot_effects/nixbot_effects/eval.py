@@ -27,6 +27,14 @@ def nix_command(*args: str) -> list[str]:
     return ["nix", "--extra-experimental-features", "nix-command flakes", *args]
 
 
+def eval_options(opts: EffectsOptions) -> list[str]:
+    """Options for a nix that evaluates the flake: the run's netrc, for
+    nix's downloader, when it has one."""
+    if opts.netrc_file is None:
+        return []
+    return ["--option", "netrc-file", str(opts.netrc_file)]
+
+
 async def git_command(args: list[str], path: Path) -> str:
     out = await stream_command(["git", "-C", str(path), *args], capture_stdout=True)
     return out.strip()
@@ -171,7 +179,7 @@ async def event_effect_function(opts: EffectsOptions, kind: str) -> str:
 
 async def _nix_eval_json(expr: str, opts: EffectsOptions) -> Any:  # noqa: ANN401
     out = await stream_command(
-        nix_command("eval", "--json", "--expr", expr),
+        nix_command(*eval_options(opts), "eval", "--json", "--expr", expr),
         capture_stdout=True,
         log=opts.log,
         debug=opts.debug,
@@ -291,6 +299,7 @@ async def _instantiate(expr: str, opts: EffectsOptions, gcroot: Path) -> str:
         # the expression uses builtins.getFlake
         "--extra-experimental-features",
         "flakes",
+        *eval_options(opts),
         "--add-root",
         str(gcroot),
         "--expr",
