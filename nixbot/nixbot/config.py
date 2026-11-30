@@ -434,10 +434,8 @@ class Config(BaseModel):
     # Reverse-proxy auth header for the authenticated username (e.g. X-Remote-User).
     proxy_auth_header: str | None = None
     build_max_silent_time: int = 60 * 20  # stop stuck builds after 20 minutes
-    build_timeout: int = 60 * 60 * 3  # 3 hours default for nix build
-    # Wall-clock limit for one nix-eval-jobs run. A hung evaluation
-    # would otherwise hold the global eval slot forever.
-    eval_timeout: int = 60 * 60
+    build_timeout: int = 60 * 60 * 3  # time limit for nix builds in seconds
+    eval_timeout: int = 60 * 60 # time limit for nix-eval-jobs in seconds
 
     # Per-attribute log size cap in bytes. Head and tail kept on truncation.
     log_size_limit: int = 64 * 1024 * 1024

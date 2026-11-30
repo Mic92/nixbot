@@ -186,6 +186,7 @@ let
       proxy_auth_header = cfg.proxyAuthHeader;
       build_max_silent_time = cfg.buildMaxSilentTime;
       build_timeout = cfg.buildTimeout;
+      eval_timeout = cfg.evalTimeout;
       http_port = cfg.port;
       http_unix_socket = if cfg.nginx.enable then webUnixSocket else null;
     }
@@ -441,7 +442,13 @@ in
     buildTimeout = lib.mkOption {
       type = lib.types.int;
       default = 60 * 60 * 3;
-      description = "Overall timeout in seconds for nix builds.";
+      description = "Time limit for nix builds in seconds.";
+    };
+
+    evalTimeout = lib.mkOption {
+      type = lib.types.int;
+      default = 60 * 60;
+      description = "Time limit for nix-eval-jobs in seconds.";
     };
 
     cacheFailedBuilds = lib.mkEnableOption "caching failed builds, skipping them until explicitly rebuilt";
