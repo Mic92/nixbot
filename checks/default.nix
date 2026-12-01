@@ -1,6 +1,5 @@
 {
   self,
-  inputs,
   lib,
   pkgs,
   ...
@@ -12,7 +11,7 @@ let
   };
 in
 {
-  treefmt = (inputs.treefmt-nix.lib.evalModule pkgs ../formatter/treefmt.nix).config.build.check self;
+  treefmt = self.formatter.${pkgs.stdenv.hostPlatform.system}.check self;
   nixbot-tests = self.packages.${pkgs.stdenv.hostPlatform.system}.nixbot.tests.pytest;
   nixbot-effects-tests = self.packages.${pkgs.stdenv.hostPlatform.system}.nixbot-effects.tests.pytest;
   effects-lib-ssh = import ./effects-lib-ssh.nix checkArgs;

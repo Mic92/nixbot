@@ -4,17 +4,12 @@
 
   inputs = {
     nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixos-unstable-small";
-
-    # used for development
-    treefmt-nix.url = "github:numtide/treefmt-nix";
-    treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
     inputs@{
       self,
       nixpkgs,
-      treefmt-nix,
       ...
     }:
     let
@@ -85,9 +80,7 @@
 
       checks = eachSystem (import ./checks);
 
-      formatter = eachSystem (
-        { pkgs, ... }: (treefmt-nix.lib.evalModule pkgs ./formatter/treefmt.nix).config.build.wrapper
-      );
+      formatter = eachSystem ({ pkgs, ... }: pkgs.treefmt.withConfig ./formatter/treefmt.nix);
 
       herculesCI = import ./herculesCI {
         inherit self;
