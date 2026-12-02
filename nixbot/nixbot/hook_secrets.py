@@ -16,18 +16,14 @@ if TYPE_CHECKING:
 
 
 class WebhookSecrets:
-    """Implements the webhook router's SecretStore protocol for one forge."""
+    """Implements the webhook router's SecretStore protocol for one forge.
+    The service makes one per configured token forge at startup."""
 
-    def __init__(self, pool: asyncpg.Pool, forge: str | None = None) -> None:
+    def __init__(self, pool: asyncpg.Pool, forge: str) -> None:
         self.pool = pool
-        # Only lookups by forge repo id need the forge scope. Rotation
-        # and creation are keyed by project id.
         self.forge = forge
 
     async def secret_for_repo(self, forge_repo_id: str) -> str | None:
-        if self.forge is None:
-            msg = "secret_for_repo needs a forge-scoped store"
-            raise RuntimeError(msg)
         return await q.webhook_secret_by_forge_repo(
             self.pool, forge=self.forge, forge_repo_id=forge_repo_id
         )

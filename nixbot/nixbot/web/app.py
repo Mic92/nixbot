@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from ..auth import AuthzConfig, SessionSigner  # noqa: TID252
     from ..forge_pr import ForgePrClient  # noqa: TID252
     from ..forge_tokens import SessionRevocations  # noqa: TID252
+    from ..hook_secrets import WebhookSecrets  # noqa: TID252
     from ..visibility import VisibilityService  # noqa: TID252
     from ..workload_identity import IdentityIssuer  # noqa: TID252
 
@@ -123,6 +124,8 @@ class WebContext:
         self.authz: AuthzConfig | None = None
         # Wired by bootstrap. Admins see Gitea webhook setup with it.
         self.webhook_base_url: str | None = None
+        # Wired by bootstrap: each token forge's webhook secrets.
+        self.webhook_secrets: dict[str, WebhookSecrets] = {}
         # Canonical externally reachable URL, used for copyable badge markup.
         self.base_url: str | None = None
         self.token_store: ApiTokenStore | None = None

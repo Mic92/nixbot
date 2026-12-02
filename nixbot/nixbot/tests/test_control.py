@@ -19,6 +19,7 @@ from nixbot.bootstrap import build_service
 from nixbot.db_gen import builds as builds_q
 from nixbot.events import BuildResult, ChangeEvent, NullStatusReporter
 from nixbot.executor import attribute_log_path
+from nixbot.hook_secrets import WebhookSecrets
 from nixbot.service import RetryingReporter, repo_info
 from nixbot.status import StatusPostError, _raise_for_status
 from nixbot.visibility import AccessCache, VisibilityService
@@ -178,6 +179,7 @@ def harness(postgres_dsn: str) -> Iterator[WebHarness]:
     def configure(app: FastAPI) -> None:
         ctx = app.state.web_context
         ctx.authz = AUTHZ
+        ctx.webhook_secrets = {"gitea": WebhookSecrets(ctx.pool, "gitea")}
         app.include_router(create_control_router(ctx, BACKEND, AUTHZ, "http://test"))
         app.include_router(
             create_control_api_router(ctx, BACKEND, AUTHZ, "http://test")
