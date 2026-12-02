@@ -260,7 +260,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
             _polled_repositories(config)
         )
     webhook_secrets = {
-        forge: WebhookSecrets(pool, forge)
+        forge: WebhookSecrets(pool, forge, forge_config.webhook_secrets)
         for forge, forge_config in (("gitea", config.gitea), ("gitlab", config.gitlab))
         if forge_config is not None
     }

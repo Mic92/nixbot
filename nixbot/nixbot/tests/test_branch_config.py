@@ -63,3 +63,18 @@ def test_oauth_secret_without_file_has_message() -> None:
     github = GitHubConfig(id=1, secret_key_file=Path("key"), oauth_id="x")
     with pytest.raises(ConfigError, match=r"github\.oauth_secret_file"):
         _ = github.oauth_secret
+
+
+def test_empty_webhook_secret_file_is_refused(tmp_path: Path) -> None:
+    """An empty secret would let anyone sign the repository's webhooks."""
+    (tmp_path / "good").write_text("s3cret\n")
+    (tmp_path / "empty").write_text("\n")
+    gitea = GiteaConfig(
+        instance_url="https://gitea.example.com",
+        webhook_secret_files={"acme/good": tmp_path / "good"},
+    )
+    assert gitea.webhook_secrets == {"acme/good": "s3cret"}
+
+    gitea.webhook_secret_files["acme/empty"] = tmp_path / "empty"
+    with pytest.raises(ConfigError, match=r"webhook_secret_files.*acme/empty"):
+        _ = gitea.webhook_secrets

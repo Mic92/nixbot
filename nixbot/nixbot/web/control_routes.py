@@ -464,14 +464,18 @@ class _ControlRoutes:
         self, request: Request, project_id: int
     ) -> HTMLResponse:
         """Rotate and show the webhook secret once. It is never
-        readable afterwards."""
+        readable afterwards. A secret the deployment sets stays as it is."""
         await self._require_repo_admin(request, project_id)
         project = await proj_gen.project_by_id(self.ctx.pool, id_=project_id)
         store = (
             self.ctx.webhook_secrets.get(project.forge) if project is not None else None
         )
-        if store is None:
+        if project is None or store is None:
             raise HTTPException(status_code=404, detail="no webhook secret")
+        if store.is_configured(f"{project.owner}/{project.name}"):
+            raise HTTPException(
+                status_code=409, detail="the deployment sets this webhook secret"
+            )
         secret = await store.rotate(project_id)
         return await self.ctx.render(
             "_webhook_secret.html", request=request, secret=secret

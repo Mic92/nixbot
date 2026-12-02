@@ -102,8 +102,10 @@ SELECT id, forge, forge_repo_id, owner, name, private FROM projects;
 SELECT id, forge, forge_repo_id FROM projects;
 
 -- name: WebhookSecretByForgeRepo :one
-SELECT s.secret FROM webhook_secrets s
-JOIN projects p ON p.id = s.project_id
+-- With the project's name, which a secret the deployment sets is keyed
+-- by. Such a project may have no generated secret.
+SELECT p.owner, p.name, s.secret FROM projects p
+LEFT JOIN webhook_secrets s ON s.project_id = p.id
 WHERE p.forge = $1 AND p.forge_repo_id = $2;
 
 -- name: WebhookSecret :one

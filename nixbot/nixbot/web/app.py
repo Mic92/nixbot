@@ -404,6 +404,7 @@ class _PageRoutes:
             status=status or "",
             ref=ref or "",
             webhook_url=await self._webhook_url(request, project),
+            webhook_secret_configured=self._webhook_secret_configured(project),
             pending_approvals=await approvals_q.pending_approvals(
                 ctx.pool, project_id=project["id"]
             ),
@@ -418,6 +419,12 @@ class _PageRoutes:
             f"/{quote(project['owner'], safe='/')}/{quote(project['name'], safe='')}"
         )
         return f"[![nixbot]({base}/badge/{project['badge_token']}.svg)]({repo_url})"
+
+    def _webhook_secret_configured(self, project: dict[str, Any]) -> bool:
+        store = self.ctx.webhook_secrets.get(project["forge"])
+        return store is not None and store.is_configured(
+            f"{project['owner']}/{project['name']}"
+        )
 
     async def _can_approve(self, request: Request, project_id: int) -> bool:
         """UX only. The approve route re-checks server-side."""

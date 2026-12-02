@@ -105,6 +105,10 @@ in
             instanceUrl = "http://localhost:3742";
             tokenFile = "/var/lib/secrets/gitea-token";
             topic = "nixbot";
+            # nixbot registers the hook that the push below delivers with
+            # this secret, as it would for a hook another tool declares.
+            webhookSecretFiles."gitea-admin/test-flake" =
+              pkgs.writeText "gitea-webhook-secret" "gitea-webhook-secret";
           };
         };
 
@@ -261,6 +265,29 @@ in
             return any(h.get("active") for h in hooks)
 
         retry(gitea_hook_registered, timeout_seconds=180)
+
+    with subtest("gitea: webhookSecretFiles sets the repository's secret"):
+        repo = json.loads(gitea.succeed(
+            "TOKEN=$(cat /tmp/gitea-token); "
+            "curl -fs -H \"Authorization: token $TOKEN\" "
+            "http://localhost:3742/api/v1/repos/gitea-admin/test-flake"
+        ))
+        # An event nixbot ignores once the signature checks out.
+        body = json.dumps({"repository": {"id": repo["id"]}}).encode()
+
+        def deliver(secret):
+            sig = hmac.new(secret, body, hashlib.sha256).hexdigest()
+            return gitea.succeed(
+                "curl -s -o /dev/null -w '%{http_code}' "
+                "-X POST http://localhost/webhooks/gitea "
+                "-H 'Content-Type: application/json' "
+                "-H 'X-Gitea-Event: ping' "
+                f"-H 'X-Gitea-Signature: {sig}' "
+                f"-d {shlex.quote(body.decode())}"
+            )
+
+        assert deliver(b"gitea-webhook-secret") == "200"
+        assert deliver(b"another-secret") == "403"
 
     with subtest("gitea: push triggers eval, build, and commit statuses"):
         gitea.succeed(

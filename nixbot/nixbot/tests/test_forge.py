@@ -574,7 +574,7 @@ async def test_gitea_hook_registration(pool: asyncpg.Pool) -> None:
     assert forge.deleted == ["1", "3"]
 
     # Secret is stable across calls.
-    assert await secrets_store.get_or_create(project_id) == secret
+    assert await secrets_store.get_or_create(project_id, "acme/widget") == secret
 
     # An existing hook is updated in place to re-sync the secret.
     forge.hooks[:] = [
@@ -595,6 +595,39 @@ async def test_gitea_hook_registration(pool: asyncpg.Pool) -> None:
     hook_id, patch_body = forge.patched[0]
     assert hook_id == "9"
     assert patch_body["config"]["secret"] == secret
+
+
+async def test_configured_webhook_secrets_win(pool: asyncpg.Pool) -> None:
+    """A repository in webhook_secret_files registers and verifies with
+    the deployment's secret, over one generated earlier, and the service
+    stores none for it. Other repositories keep generated secrets."""
+    fresh = await insert_project(pool, "fresh", forge="gitea", forge_repo_id="cfg-1")
+    older = await insert_project(pool, "older", forge="gitea", forge_repo_id="cfg-2")
+    other = await insert_project(pool, "other", forge="gitea", forge_repo_id="cfg-3")
+    await WebhookSecrets(pool, "gitea").get_or_create(older, "acme/older")
+    store = WebhookSecrets(
+        pool, "gitea", {"acme/fresh": "fresh-file", "acme/older": "older-file"}
+    )
+
+    forge = FakeGitea(hooks=[])
+    await register_repo_hook(
+        forge.client(), store, fresh, "acme", "fresh", "https://ci.example.com"
+    )
+    assert forge.created[0]["config"]["secret"] == "fresh-file"
+    assert await store.secret_for_repo("cfg-1") == "fresh-file"
+    assert (
+        await pool.fetchval(
+            "SELECT count(*) FROM webhook_secrets WHERE project_id = $1", fresh
+        )
+        == 0
+    )
+
+    assert await store.secret_for_repo("cfg-2") == "older-file"
+    assert await store.get_or_create(older, "acme/older") == "older-file"
+
+    other_secret = await store.get_or_create(other, "acme/other")
+    assert other_secret not in {"fresh-file", "older-file"}
+    assert await store.secret_for_repo("cfg-3") == other_secret
 
 
 # --- startup reconciliation ----------------------------------------

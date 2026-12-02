@@ -179,7 +179,9 @@ def harness(postgres_dsn: str) -> Iterator[WebHarness]:
     def configure(app: FastAPI) -> None:
         ctx = app.state.web_context
         ctx.authz = AUTHZ
-        ctx.webhook_secrets = {"gitea": WebhookSecrets(ctx.pool, "gitea")}
+        ctx.webhook_secrets = {
+            "gitea": WebhookSecrets(ctx.pool, "gitea", {"acme/pinned": "from-file"})
+        }
         app.include_router(create_control_router(ctx, BACKEND, AUTHZ, "http://test"))
         app.include_router(
             create_control_api_router(ctx, BACKEND, AUTHZ, "http://test")
@@ -864,6 +866,31 @@ def test_webhook_secret_regeneration(harness: WebHarness) -> None:
     new_secret = harness.run(stored())
     assert new_secret != "s3cret"
     assert new_secret in rotated.text  # shown exactly here, once
+
+
+def test_webhook_secret_set_by_deployment(harness: WebHarness) -> None:
+    """A secret from webhook_secret_files can't be rotated: a rotated
+    secret would be shown but never verify, as the file's wins."""
+
+    async def seed() -> int:
+        ctx = harness.ctx
+        ctx.webhook_base_url = "https://ci.example.com"
+        return await insert_project(
+            ctx.pool, "pinned", forge="gitea", forge_repo_id="wh-2"
+        )
+
+    pid = harness.run(seed())
+    page = harness.get("/repos/gitea/acme/pinned", ROOT).text
+    assert "set by the deployment" in page
+    assert "regenerate" not in page
+    assert harness.post(f"/admin/repos/{pid}/webhook-secret", ROOT).status_code == 409
+
+    async def stored() -> int:
+        return await harness.ctx.pool.fetchval(
+            "SELECT count(*) FROM webhook_secrets WHERE project_id = $1", pid
+        )
+
+    assert harness.run(stored()) == 0
 
 
 def test_retry_after_parsing() -> None:

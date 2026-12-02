@@ -62,6 +62,25 @@ maintainer permission to manage webhooks" warning):
 5. Trigger: **Push events** and **Merge request events**
 6. Save
 
+## Webhook declared by another tool
+
+When a tool such as OpenTofu declares the webhook, give nixbot and the tool the
+same secret token file, so nobody copies the token out of the web UI:
+
+```nix
+services.nixbot.gitlab.webhookSecretFiles = {
+  "mygroup/myrepo" = "/run/secrets/nixbot-webhook-myrepo";
+};
+```
+
+nixbot verifies the project's webhooks with this token, registers its own hook
+with it when it has Maintainer, and offers no **regenerate**. The key must match
+the project's path with namespace exactly, so update it after a rename. nixbot
+reads the files when it starts: restart it after changing one. It drops trailing
+whitespace, such as a final newline, so the tool must too, e.g. OpenTofu's
+`trimspace(file(...))`. The webhook needs the URL and triggers of the manual
+steps above.
+
 ## Notes
 
 - Commit statuses are posted per attribute plus `nixbot/nix-eval`; use them in
