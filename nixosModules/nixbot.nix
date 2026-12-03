@@ -12,6 +12,19 @@ let
   cleanUpRepoName =
     name: builtins.replaceStrings [ "/" ":" "*" ] [ "_slash_" "_colon_" "_star_" ] name;
 
+  # The systemd credential that holds a repository's webhook secret
+  # from <forge>.webhookSecretFiles.
+  webhookSecretCredential = forge: repoName: "${forge}-webhook-secret__${cleanUpRepoName repoName}";
+
+  # LoadCredential entries for <forge>.webhookSecretFiles.
+  webhookSecretCredentials =
+    forge:
+    lib.optionals cfg.${forge}.enable (
+      lib.mapAttrsToList (
+        repoName: path: "${webhookSecretCredential forge repoName}:${path}"
+      ) cfg.${forge}.webhookSecretFiles
+    );
+
   webUnixSocket = "/run/nixbot/web.sock";
 
   hasSSL =
@@ -78,6 +91,9 @@ let
             oauth_secret_file = if cfg.gitea.oauthSecretFile != null then "gitea-oauth-secret" else null;
             ssh_private_key_file = if cfg.gitea.sshPrivateKeyFile != null then "gitea-ssh-key" else null;
             ssh_known_hosts_file = cfg.gitea.sshKnownHostsFile;
+            webhook_secret_files = lib.mapAttrs (
+              repoName: _: webhookSecretCredential "gitea" repoName
+            ) cfg.gitea.webhookSecretFiles;
           };
       gitlab =
         if !cfg.gitlab.enable then
@@ -95,6 +111,9 @@ let
             oauth_secret_file = if cfg.gitlab.oauthSecretFile != null then "gitlab-oauth-secret" else null;
             ssh_private_key_file = if cfg.gitlab.sshPrivateKeyFile != null then "gitlab-ssh-key" else null;
             ssh_known_hosts_file = cfg.gitlab.sshKnownHostsFile;
+            webhook_secret_files = lib.mapAttrs (
+              repoName: _: webhookSecretCredential "gitlab" repoName
+            ) cfg.gitlab.webhookSecretFiles;
           };
       github =
         if !cfg.github.enable then
@@ -664,6 +683,22 @@ in
         default = null;
         description = "known_hosts file matched when fetching over SSH.";
       };
+
+      webhookSecretFiles = lib.mkOption {
+        type = lib.types.attrsOf lib.types.path;
+        default = { };
+        example = lib.literalExpression ''
+          { "my-org/my-repo" = "/run/secrets/nixbot-webhook-my-repo"; }
+        '';
+        description = ''
+          Webhook secrets that the deployment sets, one file per
+          repository, keyed by "owner/repo" as in repoAllowlist. nixbot
+          verifies these repositories' webhooks with them, and registers
+          its own hooks with them, instead of generating a secret, so
+          another tool, such as OpenTofu, can declare the webhook. nixbot
+          reads the files when it starts, without trailing whitespace.
+        '';
+      };
     };
 
     gitlab = {
@@ -725,6 +760,23 @@ in
         type = lib.types.nullOr lib.types.path;
         default = null;
         description = "known_hosts file matched when fetching over SSH.";
+      };
+
+      webhookSecretFiles = lib.mkOption {
+        type = lib.types.attrsOf lib.types.path;
+        default = { };
+        example = lib.literalExpression ''
+          { "my-group/my-project" = "/run/secrets/nixbot-webhook-my-project"; }
+        '';
+        description = ''
+          Webhook secret tokens that the deployment sets, one file per
+          project, keyed by its path with namespace, as in repoAllowlist.
+          nixbot verifies these projects' webhooks with them, and
+          registers its own hooks with them, instead of generating a
+          token, so another tool, such as OpenTofu, can declare the
+          webhook. nixbot reads the files when it starts, without trailing
+          whitespace.
+        '';
       };
     };
 
@@ -1264,6 +1316,8 @@ in
           ++ lib.optional (
             cfg.gitlab.enable && cfg.gitlab.sshPrivateKeyFile != null
           ) "gitlab-ssh-key:${cfg.gitlab.sshPrivateKeyFile}"
+          ++ webhookSecretCredentials "gitea"
+          ++ webhookSecretCredentials "gitlab"
           ++ lib.optional cfg.oidc.enable "oidc-client-secret:${cfg.oidc.clientSecretFile}"
           ++ lib.optional (
             cfg.workloadIdentity.signingKeyFile != null

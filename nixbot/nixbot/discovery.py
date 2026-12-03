@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 from .forge import filter_repos
 from .gitea_hooks import register_repo_hook
 from .gitlab_hooks import register_repo_hook as register_gitlab_repo_hook
-from .hook_secrets import WebhookSecrets
 from .reconcile import (
     gitea_heads,
     github_heads,
@@ -169,7 +168,7 @@ async def _register_project_hook(
     try:
         await register(
             client,
-            WebhookSecrets(s.pool, project.forge),
+            s.webhook_secrets[project.forge],
             project.id_,
             project.owner,
             project.name,

@@ -127,6 +127,23 @@ For each repository you want to build:
       Request Synchronized**
    6. Activate and save
 
+5. **Webhook declared by another tool**, such as OpenTofu: give nixbot and the
+   tool the same secret file, so nobody copies the secret out of the web UI.
+
+   ```nix
+   services.nixbot.gitea.webhookSecretFiles = {
+     "my-org/my-repo" = "/run/secrets/nixbot-webhook-my-repo";
+   };
+   ```
+
+   nixbot verifies the repository's webhooks with this secret, registers its own
+   hook with it when it is a repo admin, and offers no **regenerate**. The key
+   must match the repository's `owner/repo` exactly, so update it after a
+   rename. nixbot reads the files when it starts: restart it after changing one.
+   It drops trailing whitespace, such as a final newline, so the tool must too,
+   e.g. OpenTofu's `trimspace(file(...))`. The webhook needs the URL, content
+   type and events of step 4.
+
 ## How It Works
 
 - **Authentication**: Uses Gitea access tokens for API operations

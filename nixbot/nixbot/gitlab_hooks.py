@@ -37,7 +37,7 @@ async def register_repo_hook(  # noqa: PLR0913
     webhook_base_url: str,
 ) -> None:
     """Idempotently register our webhook."""
-    secret = await secrets_store.get_or_create(project_id)
+    secret = await secrets_store.get_or_create(project_id, f"{owner}/{repo}")
     target_url = hook_url(webhook_base_url)
     api = client.project_api_url(owner, repo)
 

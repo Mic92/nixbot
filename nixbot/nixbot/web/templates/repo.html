@@ -64,14 +64,18 @@
                 {% endif %}
               </dt>
               <dd id="webhook-secret">
-                <form method="post"
-                      action="/admin/repos/{{ project.id }}/webhook-secret"
-                      hx-post="/admin/repos/{{ project.id }}/webhook-secret"
-                      hx-target="#webhook-secret"
-                      hx-swap="outerHTML">
-                  <button>regenerate</button>
-                  <span class="muted">rotates the secret and shows it once</span>
-                </form>
+                {% if webhook_secret_configured %}
+                  <span class="muted">set by the deployment (webhookSecretFiles)</span>
+                {% else %}
+                  <form method="post"
+                        action="/admin/repos/{{ project.id }}/webhook-secret"
+                        hx-post="/admin/repos/{{ project.id }}/webhook-secret"
+                        hx-target="#webhook-secret"
+                        hx-swap="outerHTML">
+                    <button>regenerate</button>
+                    <span class="muted">rotates the secret and shows it once</span>
+                  </form>
+                {% endif %}
               </dd>
               <dt>Events</dt>
               <dd>

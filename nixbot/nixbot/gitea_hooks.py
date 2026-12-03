@@ -49,11 +49,11 @@ async def register_repo_hook(  # noqa: PLR0913
 ) -> None:
     """Idempotently register our webhook. Remove legacy buildbot hooks
     only when they point at our own webhook base URL."""
-    secret = await secrets_store.get_or_create(project_id)
+    repo_name = f"{owner}/{repo}"
+    secret = await secrets_store.get_or_create(project_id, repo_name)
     target_url = hook_url(webhook_base_url)
     legacy_urls = legacy_hook_urls(webhook_base_url)
     api = f"{client.instance_url}/api/v1/repos/{owner}/{repo}/hooks"
-    repo_name = f"{owner}/{repo}"
 
     hook_body = {
         "name": "web",

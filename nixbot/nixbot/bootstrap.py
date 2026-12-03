@@ -259,6 +259,11 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
         credentials_providers["pull_based"] = PullBasedCredentialsProvider(
             _polled_repositories(config)
         )
+    webhook_secrets = {
+        forge: WebhookSecrets(pool, forge, forge_config.webhook_secrets)
+        for forge, forge_config in (("gitea", config.gitea), ("gitlab", config.gitlab))
+        if forge_config is not None
+    }
 
     reporter = None
     if posters:
@@ -316,6 +321,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
         gitea=gitea,
         gitlab=gitlab,
         credentials_providers=credentials_providers,
+        webhook_secrets=webhook_secrets,
         gate_poster=reporter if github is not None else None,
         # DB clock, not app clock: the crash sweep compares it against
         # started_at columns set by now() in SQL.
@@ -345,6 +351,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
     ctx.authz = authz
     ctx.base_url = config.url
     ctx.webhook_base_url = config.webhook_base_url or config.url
+    ctx.webhook_secrets = webhook_secrets
     ctx.token_store = ApiTokenStore(pool)
     ctx.proxy_auth_header = config.proxy_auth_header
     ctx.forge_pr = ForgePrClient(github, gitea, gitlab)
@@ -396,8 +403,8 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
         create_webhook_router(
             service,
             config.github.webhook_secret if config.github is not None else None,
-            WebhookSecrets(pool, "gitea") if config.gitea is not None else None,
-            WebhookSecrets(pool, "gitlab") if config.gitlab is not None else None,
+            webhook_secrets.get("gitea"),
+            webhook_secrets.get("gitlab"),
         ),
         include_in_schema=False,
     )

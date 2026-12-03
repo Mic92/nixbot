@@ -96,6 +96,11 @@ class TokenForgeConfig(BaseModel):
     ssh_private_key_file: Path | None = None
     ssh_known_hosts_file: Path | None = None
 
+    # Webhook secrets the deployment sets, by "owner/repo" as in the
+    # repo allowlist. These repositories use them in place of the
+    # secrets the service generates (hook_secrets.py).
+    webhook_secret_files: dict[str, Path] = Field(default_factory=dict)
+
     @property
     def token(self) -> str:
         return read_secret_file(self.token_file)
@@ -109,6 +114,21 @@ class TokenForgeConfig(BaseModel):
             )
             raise ConfigError(msg)
         return read_secret_file(self.oauth_secret_file)
+
+    @property
+    def webhook_secrets(self) -> dict[str, str]:
+        secrets = {
+            repo: read_secret_file(path)
+            for repo, path in self.webhook_secret_files.items()
+        }
+        # Anyone can sign a webhook with an empty key.
+        if empty := sorted(repo for repo, secret in secrets.items() if not secret):
+            msg = (
+                f"{self._config_key}.webhook_secret_files: "
+                f"the secret of {', '.join(empty)} is empty"
+            )
+            raise ConfigError(msg)
+        return secrets
 
     model_config = ConfigDict(
         extra="forbid",

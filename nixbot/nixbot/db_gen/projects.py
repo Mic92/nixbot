@@ -9,6 +9,7 @@ __all__: collections.abc.Sequence[str] = (
     "ProjectForgeIdsRow",
     "ProjectVisibilityRowsRow",
     "QueryResults",
+    "WebhookSecretByForgeRepoRow",
     "advance_reconcile_watermark",
     "count_discovered_projects",
     "count_enabled_projects",
@@ -61,6 +62,13 @@ class ProjectForgeIdsRow:
     id_: int
     forge: str
     forge_repo_id: str
+
+
+@dataclasses.dataclass()
+class WebhookSecretByForgeRepoRow:
+    owner: str
+    name: str
+    secret: str | None
 
 
 COUNT_DISCOVERED_PROJECTS: typing.Final[str] = """-- name: CountDiscoveredProjects :one
@@ -167,8 +175,8 @@ SELECT id, forge, forge_repo_id FROM projects
 """
 
 WEBHOOK_SECRET_BY_FORGE_REPO: typing.Final[str] = """-- name: WebhookSecretByForgeRepo :one
-SELECT s.secret FROM webhook_secrets s
-JOIN projects p ON p.id = s.project_id
+SELECT p.owner, p.name, s.secret FROM projects p
+LEFT JOIN webhook_secrets s ON s.project_id = p.id
 WHERE p.forge = $1 AND p.forge_repo_id = $2
 """
 
@@ -324,11 +332,11 @@ def project_forge_ids(conn: ConnectionLike) -> QueryResults[ProjectForgeIdsRow]:
     return QueryResults(conn, PROJECT_FORGE_IDS, _decode_hook)
 
 
-async def webhook_secret_by_forge_repo(conn: ConnectionLike, *, forge: str, forge_repo_id: str) -> str | None:
+async def webhook_secret_by_forge_repo(conn: ConnectionLike, *, forge: str, forge_repo_id: str) -> WebhookSecretByForgeRepoRow | None:
     row = await conn.fetchrow(WEBHOOK_SECRET_BY_FORGE_REPO, forge, forge_repo_id)
     if row is None:
         return None
-    return row[0]
+    return WebhookSecretByForgeRepoRow(owner=row[0], name=row[1], secret=row[2])
 
 
 async def webhook_secret(conn: ConnectionLike, *, project_id: int) -> str | None:

@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from .db import BuildRecord
     from .db_gen.models import Project
     from .forge import GiteaClient, GitHubAppClient, GitlabClient
+    from .hook_secrets import WebhookSecrets
     from .orchestrator import Orchestrator
     from .polling import PolledRepository
     from .repos import RepoStore
@@ -202,6 +203,8 @@ class CIService:
     gitea: GiteaClient | None = None
     gitlab: GitlabClient | None = None
     credentials_providers: dict[str, CredentialsProvider] = field(default_factory=dict)
+    # Each token forge's webhook secrets, by forge name.
+    webhook_secrets: dict[str, WebhookSecrets] = field(default_factory=dict)
     gate_poster: GatePoster | None = None
     # Strong references to fire-and-forget tasks: the event loop only
     # keeps weak references, so an unreferenced running build could be
