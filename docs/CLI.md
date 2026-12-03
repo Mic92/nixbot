@@ -102,6 +102,7 @@ build number from the `HEAD` commit; both can be given explicitly
 
 ```console
 nbo repo list
+nbo repo refresh                        # re-run discovery to list a new repository
 nbo repo enable github/acme/widget      # instance admin or forge repo admin
 nbo build list --branch main
 nbo build view 412                      # status, attribute summary, failed attributes

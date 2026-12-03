@@ -189,6 +189,12 @@ def cmd_repo_set_enabled(client: NixbotClient, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_repo_refresh(client: NixbotClient, _args: argparse.Namespace) -> int:
+    client.refresh_repos()
+    print(f"repository discovery refreshed on {client.http.base_url}")
+    return EXIT_OK
+
+
 def cmd_build_list(client: NixbotClient, args: argparse.Namespace) -> int:
     repo = resolve_repo(client, args.repo)
     page = client.builds(
@@ -692,6 +698,9 @@ def build_parser() -> argparse.ArgumentParser:
     repo_list = repo.add_parser("list", help="enabled repositories")
     _add_json_arg(repo_list)
     repo_list.set_defaults(func=cmd_repo_list)
+    repo.add_parser(
+        "refresh", help="re-run repository discovery on the server now"
+    ).set_defaults(func=cmd_repo_refresh)
     for action in ("enable", "disable"):
         p = repo.add_parser(action, help=f"{action} CI for a repository")
         p.add_argument(

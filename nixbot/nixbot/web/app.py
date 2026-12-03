@@ -879,6 +879,7 @@ the instance restricts project visibility.
   -> start an onSchedule effect now: {run_id, action}
 - POST /api/repos/{forge}/{owner}/{name}/enable (admin)
 - POST /api/repos/{forge}/{owner}/{name}/disable (admin)
+- POST /api/repos/refresh -> re-run forge discovery now: {action}
 
 ## Command line
 

@@ -68,6 +68,10 @@ class ScheduleRunResult(BaseModel):
     action: str
 
 
+class RefreshResult(BaseModel):
+    action: str
+
+
 class ApproveResult(BaseModel):
     pr_number: int
     action: str
@@ -399,12 +403,17 @@ class _ControlRoutes:
         created repo in the enable search. Anonymous requests are
         rejected and the backend debounces, so outsiders cannot hammer
         the forge APIs."""
+        await self.api_refresh_repos(request)
+        return RedirectResponse(f"/?q={quote(q)}" if q else "/", status_code=303)
+
+    async def api_refresh_repos(self, request: Request) -> dict:
+        """Re-run forge discovery now. Authz: any logged-in user."""
         if not same_origin(request, self.own_url):
             raise HTTPException(status_code=403, detail="cross-origin request")
         if await self.ctx.request_user(request) is None:
             raise HTTPException(status_code=403, detail="login required")
         await self.backend.refresh_projects()
-        return RedirectResponse(f"/?q={quote(q)}" if q else "/", status_code=303)
+        return {"action": "refresh"}
 
     async def toggle_repo(
         self, request: Request, project_id: int, q: Annotated[str, Form()] = ""
@@ -540,6 +549,9 @@ def create_control_api_router(
         f"{base}/schedules/{{schedule}}/effects/{{effect}}/run",
         response_model=ScheduleRunResult,
     )(routes.api_run_schedule)
+    router.post("/repos/refresh", response_model=RefreshResult)(
+        routes.api_refresh_repos
+    )
     router.post(f"{base}/enable", response_model=EnableResult)(routes.api_set_enabled)
     router.post(f"{base}/disable", response_model=EnableResult)(routes.api_set_enabled)
     router.post(f"{base}/pulls/{{pr_number}}/approve", response_model=ApproveResult)(
