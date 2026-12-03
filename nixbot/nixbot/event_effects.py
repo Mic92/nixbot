@@ -194,6 +194,7 @@ async def _run(
                     tag=tag,
                     git_token=credentials.token if credentials is not None else None,
                     task_token=task_token,
+                    credentials=credentials,
                 )
                 ctx.effect_checkout = checkout
                 ctx.bind_id_token_audiences = partial(

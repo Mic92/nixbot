@@ -36,6 +36,9 @@ class EffectsOptions:
     secrets: dict[str, Any] | None = None
     git_token: str | None = None
     task_token: str | None = None
+    # For nix's downloader while evaluating, which fetches e.g. the Git LFS
+    # objects of a flake with inputs.self.lfs. Never given to the effect.
+    netrc_file: Path | None = None
     # Hercules state API + project metadata.
     api_base_url: str | None = None
     # Called with the audiences the effect declares via idTokenAudiences,
