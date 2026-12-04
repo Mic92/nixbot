@@ -2452,6 +2452,64 @@ def test_project_effects_filter_and_paginate(client: WebHarness) -> None:
     assert "loading more" not in rest
 
 
+def test_api_list_effect_runs_filter_and_paginate(client: WebHarness) -> None:
+    """/api/.../effects/runs filters by trigger/schedule/effect/status and
+    paginates with the `before` cursor."""
+    ctx = client.ctx
+
+    async def setup() -> list[int]:
+        project_id = await ctx.pool.fetchval(
+            "SELECT id FROM projects WHERE forge_repo_id = 'web-1'"
+        )
+        await ctx.pool.execute("DELETE FROM effect_runs WHERE schedule_name = 'api-pg'")
+        return [
+            await _insert_scheduled_run(
+                ctx.pool,
+                project_id,
+                schedule_name="api-pg",
+                effect="update",
+                status="failed" if i == 0 else "succeeded",
+            )
+            for i in range(5)
+        ]
+
+    ids = client.run(setup())
+    url = "/api/repos/github/acme/widget/effects/runs"
+    base_params: dict[str, str | int] = {
+        "trigger": "schedule",
+        "schedule": "api-pg",
+        "effect": "update",
+    }
+
+    first = client.run(client.http.get(url, params={**base_params, "limit": 3}))
+    assert first.status_code == 200
+    body = first.json()
+    assert body["has_next"] is True
+    assert [r["id"] for r in body["items"]] == [ids[4], ids[3], ids[2]]
+    assert body["items"][0]["schedule_name"] == "api-pg"
+    assert body["items"][0]["build_number"] is None
+
+    second = client.run(
+        client.http.get(
+            url,
+            params={**base_params, "limit": 3, "before": body["items"][-1]["id"]},
+        )
+    )
+    assert second.status_code == 200
+    body2 = second.json()
+    assert body2["has_next"] is False
+    assert [r["id"] for r in body2["items"]] == [ids[1], ids[0]]
+
+    failed = client.run(
+        client.http.get(url, params={**base_params, "status": "failed"})
+    )
+    assert failed.status_code == 200
+    assert [r["id"] for r in failed.json()["items"]] == [ids[0]]
+
+    bad_trigger = client.run(client.http.get(url, params={"trigger": "bogus"}))
+    assert bad_trigger.status_code == 422
+
+
 def test_scheduled_run_stream_replays_history(
     client: WebHarness, tmp_path: Path
 ) -> None:

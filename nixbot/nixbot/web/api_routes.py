@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import json
 from datetime import datetime  # noqa: TC003 (pydantic needs the runtime type)
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from ..ansi import strip_ansi  # noqa: TID252
-from .queries import BuildFilters
+from .effect_rows import STATUS_FILTERS, TRIGGERS
+from .queries import PAGE_SIZE, BuildFilters
 
 if TYPE_CHECKING:
     from .app import WebContext
@@ -134,6 +135,11 @@ class EffectRun(Effect):
     skip_reason: str | None
 
 
+class EffectRunPage(BaseModel):
+    items: list[EffectRun]
+    has_next: bool
+
+
 class BuildDetail(BaseModel):
     build: Build
     attributes: list[Attribute]
@@ -210,6 +216,21 @@ async def _build_or_404(  # noqa: PLR0913
         raise HTTPException(status_code=404)
     await ctx.queries.attach_eval_queue([build], await ctx.visible_repo_ids(request))
     return build
+
+
+def _effect_run_filters(
+    status: str | None, trigger: str | None
+) -> tuple[tuple[str, ...] | None, str | None]:
+    statuses = STATUS_FILTERS.get(status, (status,)) if status else None
+    trigger = trigger or None
+    if trigger is not None and trigger not in TRIGGERS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"invalid trigger {trigger!r}: expected one of {', '.join(TRIGGERS)}"
+            ),
+        )
+    return statuses, trigger
 
 
 def create_api_router(ctx: WebContext) -> APIRouter:
@@ -320,6 +341,44 @@ def create_api_router(ctx: WebContext) -> APIRouter:
             clean_row(h)
             for h in await ctx.queries.attribute_history(project["id"], attr)
         ]
+
+    @router.get(
+        "/repos/{forge}/{owner:owner}/{name:segment}/effects/runs",
+        response_model=EffectRunPage,
+    )
+    async def list_effect_runs(  # noqa: PLR0913
+        request: Request,
+        forge: str,
+        owner: str,
+        name: str,
+        status: str | None = None,
+        trigger: str | None = None,
+        effect: str | None = None,
+        schedule: str | None = None,
+        before: Annotated[int | None, Query(ge=1)] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = PAGE_SIZE,
+    ) -> dict[str, Any]:
+        """Effect runs of a project, newest first, with cursor pagination.
+
+        `trigger` is one of push, check, tag, schedule, event; `status`
+        accepts the status-group aliases (failed, waiting, succeeded,
+        skipped) as well as raw DB statuses.
+        """
+        project = await ctx.repo_or_404(forge, owner, name, request)
+        statuses, trigger = _effect_run_filters(status, trigger)
+        runs = await ctx.queries.project_effects(
+            project["id"],
+            statuses=statuses,
+            trigger=trigger,
+            effect=effect or None,
+            schedule=schedule or None,
+            before=before,
+            limit=limit + 1,
+        )
+        return {
+            "items": [clean_row(r) for r in runs[:limit]],
+            "has_next": len(runs) > limit,
+        }
 
     @router.get("/queue", response_model=list[QueueEntry])
     async def get_queue(request: Request) -> list[dict[str, Any]]:
