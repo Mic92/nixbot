@@ -852,6 +852,10 @@ the instance restricts project visibility.
 - GET /api/repos/{forge}/{owner}/{name}/builds/{number}/logs/{attr}/stream
   -> SSE while the attribute runs: `state` snapshot (no history), then
      drv/line/phase/drv-done deltas with raw text, `done` at the end
+- GET /api/repos/{forge}/{owner}/{name}/effects/runs
+  -> effect runs of a project, newest first: {items, has_next}
+     (filters: trigger=push|check|tag|schedule|event, schedule, effect, status,
+     before=<id>, limit=N)
 - GET /api/repos/{forge}/{owner}/{name}/effects/runs/{id}
   -> one effect run: kind, name, status, error, skip_reason, build_number
      (ids are in `effects` of the build; scheduled runs have no build)
