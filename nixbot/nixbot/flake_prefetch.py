@@ -177,6 +177,15 @@ async def prefetch_flake_inputs(
         if cache_dir is not None:
             await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
         env = _prefetch_env(credentials, home, cache_dir)
+        if await asyncio.to_thread((worktree_path / ".tack" / "diffs").is_dir):
+            logger.info(
+                "building tack patched inputs", extra={"flake_dir": str(flake_dir)}
+            )
+            await _run(
+                ["nix-build", ".tack", "-A", "_patched", "--no-out-link"],
+                env,
+                worktree_path,
+            )
         logger.info("prefetching flake inputs", extra={"flake_dir": str(flake_dir)})
         await _run(build_prefetch_command(flake_dir, branch_config), env, worktree_path)
         stdout = await _run(
