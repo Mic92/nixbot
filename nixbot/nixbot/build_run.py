@@ -688,7 +688,7 @@ class _OrchestratorExecutor:
             if job.build_dependencies_only
             else [p for p in job.outputs.values() if p]
         )
-        store = self.o.config.upload_store_for(self.event.repo.name)
+        store = self.o.config.upload_store_for(self.event.repo.name, job.system)
         results = await asyncio.gather(
             *(u.upload(paths, store) for u in self.o.uploaders)
         )
@@ -737,7 +737,7 @@ class _OrchestratorExecutor:
             await self.cancel_event.wait()
             attr_cancel.set()
 
-        upload_store = self.o.config.upload_store_for(self.event.repo.name)
+        upload_store = self.o.config.upload_store_for(self.event.repo.name, job.system)
 
         def on_built(drv: str) -> None:
             for uploader in self.o.uploaders:
@@ -757,7 +757,7 @@ class _OrchestratorExecutor:
                     identity=identity_from_event(
                         self.event, "build", self.build_record.id_
                     ),
-                    store=self.o.config.store_for(self.event.repo.name),
+                    store=self.o.config.store_for(self.event.repo.name, job.system),
                 )
                 if outcome == BuildOutcome.success:
                     outcome = await self._after_success(job, writer)

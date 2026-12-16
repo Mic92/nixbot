@@ -359,7 +359,6 @@ class BuildSettings:
     log_size_limit: int = 64 * 1024 * 1024
     # Extra `nix build` arguments, e.g. --option overrides.
     extra_args: list[str] = field(default_factory=list)
-    store: BuildStoreConfig | None = None
     issuer: IdentityIssuer | None = None
 
 
@@ -378,7 +377,6 @@ def build_nix_command(
     out_link: Path,
     store: BuildStoreConfig | None = None,
 ) -> list[str]:
-    store = store if store is not None else settings.store
     return [
         "nix",
         "build",
@@ -822,7 +820,6 @@ class NixBuildExecutor:
         a False return (row already terminal) skips the build. on_built
         receives each .drv nix ran a builder for."""
         cancel_event = cancel_event or asyncio.Event()
-        store = store if store is not None else self.settings.store
         if cancel_event.is_set():
             return BuildOutcome.cancelled
         if not build_installables(job):

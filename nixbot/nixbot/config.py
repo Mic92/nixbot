@@ -231,8 +231,12 @@ class BuildStoreConfig(BaseModel):
     # Repositories this store serves, as "owner/repo" or an fnmatch
     # pattern ("owner/*"). Empty means every repository.
     repos: list[str] = []
+    # Systems built here, or every system if empty.
+    systems: list[str] = []
 
-    def serves(self, repo: str) -> bool:
+    def serves(self, repo: str, system: str | None = None) -> bool:
+        if self.systems and system not in self.systems:
+            return False
         if not self.repos:
             return True
         return any(fnmatch.fnmatchcase(repo, pattern) for pattern in self.repos)
@@ -479,17 +483,16 @@ class Config(BaseModel):
                 raise ValueError(msg)
         return self
 
-    def store_for(self, repo: str) -> BuildStoreConfig | None:
-        """The build store for `repo` ("owner/repo"): the first matching
-        entry in `build_stores`, else the instance-wide `build_store`."""
-        for store in self.build_stores:
-            if store.serves(repo):
-                return store
-        return self.build_store
+    def store_for(
+        self, repo: str, system: str | None = None
+    ) -> BuildStoreConfig | None:
+        """Build store for `repo` ("owner/repo") and `system`, or None to build locally."""
+        stores = (*self.build_stores, self.build_store)
+        return next((s for s in stores if s and s.serves(repo, system)), None)
 
-    def upload_store_for(self, repo: str) -> str:
-        """URL of `repo`'s build store, or '' for the local store."""
-        store = self.store_for(repo)
+    def upload_store_for(self, repo: str, system: str) -> str:
+        """URL of the store `repo` builds `system` in, or '' for the local store."""
+        store = self.store_for(repo, system)
         return store.url if store else ""
 
     @classmethod

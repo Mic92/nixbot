@@ -55,9 +55,10 @@ let
             url = cfg.buildStore.url;
             oidc_audience = cfg.buildStore.oidcAudience;
             credential_env = cfg.buildStore.credentialEnv;
+            inherit (cfg.buildStore) systems;
           };
       build_stores = lib.mapAttrsToList (repos: store: {
-        inherit (store) url;
+        inherit (store) url systems;
         oidc_audience = store.oidcAudience;
         credential_env = store.credentialEnv;
         repos = [ repos ];
@@ -342,6 +343,20 @@ in
         description = "Environment variable that carries the token file path to nix.";
       };
 
+      systems = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [
+          "x86_64-linux"
+          "aarch64-linux"
+        ];
+        description = ''
+          Systems to build in {option}`buildStore.url`, or empty for every
+          system. With a list, attributes for other systems and
+          import-from-derivation builds use the local store.
+        '';
+      };
+
       perRepo = lib.mkOption {
         default = { };
         example = lib.literalExpression ''
@@ -381,6 +396,11 @@ in
                 type = lib.types.str;
                 default = "NIX_GRPC_TOKEN_FILE";
                 description = "As {option}`buildStore.credentialEnv`, for this store.";
+              };
+              systems = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = "As {option}`buildStore.systems`, for this store.";
               };
             };
           }
