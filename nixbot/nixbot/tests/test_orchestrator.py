@@ -338,6 +338,32 @@ async def test_per_repo_build_store_reaches_the_executor(
     assert [s.url for s in executor.stores if s] == ["ssh-ng://nixbot@hub"]
 
 
+@pytest.mark.asyncio
+async def test_build_store_skips_systems_it_does_not_build(
+    make_env: EnvFactory, upstream: Path
+) -> None:
+    hub = BuildStoreConfig(
+        url="ssh-ng://nixbot@hub", repos=["acme/split"], systems=["x86_64-linux"]
+    )
+    executor = FakeExecutor()
+    jobs = [mk_job("linux"), mk_job("darwin", system="aarch64-darwin")]
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner(jobs), executor, name="split"
+    )
+    orchestrator.config.build_systems = ["x86_64-linux", "aarch64-darwin"]
+    orchestrator.config.build_stores = [hub]
+    event = ChangeEvent(
+        repo=project,
+        branch="main",
+        commit_sha=git(upstream, "rev-parse", "HEAD"),
+    )
+    await orchestrator.handle_change_event(event)
+    assert sorted(s.url if s else "" for s in executor.stores) == [
+        "",
+        "ssh-ng://nixbot@hub",
+    ]
+
+
 @pytest.fixture
 def run_effect_build(
     pool: asyncpg.Pool,

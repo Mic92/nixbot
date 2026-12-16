@@ -55,9 +55,10 @@ let
             url = cfg.buildStore.url;
             oidc_audience = cfg.buildStore.oidcAudience;
             credential_env = cfg.buildStore.credentialEnv;
+            inherit (cfg.buildStore) systems;
           };
       build_stores = lib.mapAttrsToList (repos: store: {
-        inherit (store) url;
+        inherit (store) url systems;
         oidc_audience = store.oidcAudience;
         credential_env = store.credentialEnv;
         repos = [ repos ];
@@ -318,8 +319,8 @@ in
         description = ''
           Build in this remote store (`nix build --store`) instead of the
           local one, including import-from-derivation builds during
-          evaluation. Outputs stay there, so this cannot be combined with
-          {option}`uploaders`.
+          evaluation. Outputs stay there; batch {option}`uploaders` read
+          them with `NIX_REMOTE` set to this store.
         '';
       };
 
@@ -340,6 +341,20 @@ in
         type = lib.types.str;
         default = "NIX_GRPC_TOKEN_FILE";
         description = "Environment variable that carries the token file path to nix.";
+      };
+
+      systems = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [
+          "x86_64-linux"
+          "aarch64-linux"
+        ];
+        description = ''
+          Systems to build in {option}`buildStore.url`, or empty for every
+          system. With a list, attributes for other systems and
+          import-from-derivation builds use the local store.
+        '';
       };
 
       perRepo = lib.mkOption {
@@ -381,6 +396,11 @@ in
                 type = lib.types.str;
                 default = "NIX_GRPC_TOKEN_FILE";
                 description = "As {option}`buildStore.credentialEnv`, for this store.";
+              };
+              systems = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+                description = "As {option}`buildStore.systems`, for this store.";
               };
             };
           }
@@ -939,9 +959,10 @@ in
       default = [ ];
       description = ''
         Binary-cache push commands. Each receives batches of store paths:
-        every derivation nixbot built locally (intermediates included) plus
-        each attribute's outputs. Pending paths survive restarts. Failures
-        are logged, never fail a build.
+        every derivation nixbot built (intermediates included) plus each
+        attribute's outputs. Paths built in a remote {option}`buildStore`
+        arrive with `NIX_REMOTE` set to it. Pending paths survive restarts.
+        Failures are logged, never fail a build.
       '';
       type = lib.types.listOf (
         lib.types.submodule {

@@ -29,11 +29,11 @@ if TYPE_CHECKING:
     import asyncpg
 
 
-async def identity(paths: set[str]) -> set[str]:
+async def identity(paths: set[str], _store: str = "") -> set[str]:
     return paths
 
 
-async def drv_to_out(paths: set[str]) -> set[str]:
+async def drv_to_out(paths: set[str], _store: str = "") -> set[str]:
     # Stand-in for nix-store: failed.drv has no valid output.
     return {p.removesuffix(".drv") for p in paths if p != "/nix/store/failed.drv"}
 
@@ -119,8 +119,12 @@ async def test_pending_paths_survive_restart(
     pool: asyncpg.Pool, tmp_path: Path
 ) -> None:
     # Left over by a previous service instance that died mid-batch.
-    await q.enqueue_upload_paths(pool, uploader="up", paths=["/nix/store/old"])
-    await q.enqueue_upload_paths(pool, uploader="gone", paths=["/nix/store/x"])
+    await q.enqueue_upload_paths(
+        pool, uploader="up", store="", paths=["/nix/store/old"]
+    )
+    await q.enqueue_upload_paths(
+        pool, uploader="gone", store="", paths=["/nix/store/x"]
+    )
     up = Uploader.create(recorder(tmp_path), pool, resolve=identity)
     async with running(up, pool):
         assert (await up.upload(["/nix/store/new"])).success
@@ -129,6 +133,41 @@ async def test_pending_paths_survive_restart(
     assert "/nix/store/new" in lines
     # Rows of uploaders no longer configured are dropped at startup.
     assert await pool.fetchval("SELECT count(*) FROM upload_queue") == 0
+
+
+async def test_build_store_paths_resolve_and_push_from_their_store(
+    pool: asyncpg.Pool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NIX_REMOTE", raising=False)
+    homes = {"/nix/store/local": "", "/nix/store/remote": "ssh-ng://hub"}
+
+    async def in_store(paths: set[str], store: str) -> set[str]:
+        return {p for p in paths if homes[p] == store}
+
+    log = tmp_path / "up.log"
+    cfg = UploaderConfig(
+        name="up",
+        # Pushes from the build store fail.
+        command=[
+            "sh",
+            "-c",
+            'echo "${NIX_REMOTE:-local}" "$@" >> "$LOG"; [ -z "$NIX_REMOTE" ]',
+            "sh",
+        ],
+        environment={"LOG": str(log)},
+    )
+    up = Uploader.create(cfg, pool, resolve=in_store, retry_delay=0.01)
+    async with running(up, pool):
+        local, remote = await asyncio.gather(
+            up.upload(["/nix/store/local"]),
+            up.upload(["/nix/store/remote"], "ssh-ng://hub"),
+        )
+    assert local.success
+    assert not remote.success
+    assert set(log.read_text().splitlines()) == {
+        "local /nix/store/local",
+        "ssh-ng://hub /nix/store/remote",
+    }
 
 
 def streamer(tmp_path: Path, body: str, name: str = "up") -> UploaderConfig:
@@ -215,7 +254,9 @@ async def test_stream_child_crash_refeeds_pending(
             m.touch(); sys.exit(3)
         ok(p)
     """
-    await q.enqueue_upload_paths(pool, uploader="up", paths=["/nix/store/old"])
+    await q.enqueue_upload_paths(
+        pool, uploader="up", store="", paths=["/nix/store/old"]
+    )
     up = Uploader.create(
         streamer(tmp_path, body), pool, resolve=identity, retry_delay=0.01
     )

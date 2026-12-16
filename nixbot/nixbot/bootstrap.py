@@ -291,7 +291,6 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
             max_silent_time=config.build_max_silent_time,
             show_trace=config.show_trace_on_failure,
             log_size_limit=config.log_size_limit,
-            store=config.build_store,
             issuer=identity_issuer,
         ),
     )

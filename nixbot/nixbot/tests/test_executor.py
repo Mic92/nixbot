@@ -239,30 +239,16 @@ def test_build_nix_command(tmp_path: Path) -> None:
 
 
 def test_build_nix_command_remote_store(tmp_path: Path) -> None:
-    settings = BuildSettings(
-        log_dir=tmp_path,
-        store=BuildStoreConfig(url="grpc://farm.example.com:50051?system=x86_64-linux"),
+    cmd = build_nix_command(
+        mk_job(),
+        BuildSettings(log_dir=tmp_path),
+        tmp_path / "result-foo",
+        BuildStoreConfig(url="grpc://farm.example.com:50051?system=x86_64-linux"),
     )
-    cmd = build_nix_command(mk_job(), settings, tmp_path / "result-foo")
     assert cmd[cmd.index("--store") + 1].startswith("grpc://farm.example.com")
     assert cmd[cmd.index("--eval-store") + 1] == "auto"
     assert "--out-link" not in cmd
     assert cmd[-1] == "/nix/store/foo.drv^*"
-
-
-def test_build_nix_command_per_build_store_overrides(tmp_path: Path) -> None:
-    """A per-build store wins over the instance-wide one."""
-    settings = BuildSettings(
-        log_dir=tmp_path,
-        store=BuildStoreConfig(url="grpc://farm.example.com:50051"),
-    )
-    cmd = build_nix_command(
-        mk_job(),
-        settings,
-        tmp_path / "result-foo",
-        BuildStoreConfig(url="ssh-ng://nixbot@hub.example.com", repos=["o/r"]),
-    )
-    assert cmd[cmd.index("--store") + 1] == "ssh-ng://nixbot@hub.example.com"
 
 
 def test_store_for_picks_per_repo_then_default() -> None:
@@ -288,14 +274,41 @@ def test_store_for_picks_per_repo_then_default() -> None:
     assert other.url == "grpc://farm:50051"
 
 
-def test_uploaders_conflict_with_build_store() -> None:
-    with pytest.raises(ValueError, match="cannot be combined"):
+def test_store_for_skips_stores_without_the_system() -> None:
+    config = Config.model_validate(
+        {
+            "build_systems": ["x86_64-linux", "aarch64-darwin"],
+            "url": "https://ci.example.com",
+            "build_stores": [
+                {"url": "ssh-ng://hub", "repos": ["o/r"], "systems": ["x86_64-linux"]},
+            ],
+        }
+    )
+    linux = config.store_for("o/r", "x86_64-linux")
+    assert linux is not None
+    assert linux.url == "ssh-ng://hub"
+    assert config.store_for("o/r", "aarch64-darwin") is None
+    # Import-from-derivation builds have no system to match.
+    assert config.store_for("o/r") is None
+
+
+@pytest.mark.parametrize(
+    ("store", "uploader", "error"),
+    [
+        ({"url": "ssh-ng://hub"}, {"paths_via": "stream"}, "stream uploaders"),
+        ({"url": "grpc://farm:50051", "oidc_audience": "farm"}, {}, "oidc_audience"),
+    ],
+)
+def test_uploaders_reject_build_stores_they_cannot_read(
+    store: dict[str, str], uploader: dict[str, str], error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
         Config.model_validate(
             {
                 "build_systems": ["x86_64-linux"],
                 "url": "https://ci.example.com",
-                "build_store": {"url": "grpc://farm:50051"},
-                "uploaders": [{"name": "u", "command": ["true"]}],
+                "build_store": store,
+                "uploaders": [{"name": "u", "command": ["true"], **uploader}],
             }
         )
 
@@ -1092,19 +1105,22 @@ cat "$FARM_TOKEN" >> {seen}; echo >> {seen}
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
     issuer = make_issuer(tmp_path)
     issuer.token_ttl = 1
-    settings = BuildSettings(
-        log_dir=tmp_path,
-        store=BuildStoreConfig(
-            url="grpc://farm:50051",
-            oidc_audience="nix-farm",
-            credential_env="FARM_TOKEN",
-        ),
-        issuer=issuer,
+    store = BuildStoreConfig(
+        url="grpc://farm:50051",
+        oidc_audience="nix-farm",
+        credential_env="FARM_TOKEN",
     )
-    executor = NixBuildExecutor(FairScheduler(1), settings)
+    executor = NixBuildExecutor(
+        FairScheduler(1), BuildSettings(log_dir=tmp_path, issuer=issuer)
+    )
     writer = LogWriter(path=tmp_path / "log.zst")
     outcome = await executor.build_attribute(
-        "b", mk_job(), writer, tmp_path, identity=push_identity(effect="build")
+        "b",
+        mk_job(),
+        writer,
+        tmp_path,
+        identity=push_identity(effect="build"),
+        store=store,
     )
     await writer.close()
     assert outcome == BuildOutcome.success

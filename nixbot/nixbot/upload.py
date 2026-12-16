@@ -8,6 +8,11 @@ their outputs are invalid (the derivation failed).
 Batch uploaders run one push over whatever accumulated. Stream
 uploaders keep one long-running child (`niks3 push --stdin`) that
 acknowledges each path, so an attribute waits only for its own paths.
+
+Each queued path records the build store it was built in, or '' for
+the local store. Batch uploaders push each store's paths separately,
+with `NIX_REMOTE` set to that store. Stream uploaders push from the
+local store only.
 """
 
 from __future__ import annotations
@@ -121,14 +126,18 @@ def parse_path_info(stdout: str) -> set[str]:
     return {e["path"] for e in data if e.get("valid", True)}
 
 
-async def resolve_valid_outputs(paths: set[str]) -> set[str]:
+async def resolve_valid_outputs(paths: set[str], store: str = "") -> set[str]:
     """Map .drv paths to their outputs and drop paths not in the store."""
     args = sorted(f"{p}^*" if p.endswith(".drv") else p for p in paths)
     valid: set[str] = set()
     for chunk in chunk_args(args):
-        rc, stdout = await _run([*PATH_INFO_CMD, *chunk], merge_stderr=False)
+        rc, stdout = await _run(
+            [*PATH_INFO_CMD, *chunk],
+            env={**os.environ, "NIX_REMOTE": store} if store else None,
+            merge_stderr=False,
+        )
         if rc != 0:
-            logger.warning("nix path-info failed", extra={"rc": rc})
+            logger.warning("nix path-info failed", extra={"rc": rc, "store": store})
             continue
         valid |= parse_path_info(stdout)
     return valid
@@ -140,9 +149,9 @@ class Uploader:
     pool: asyncpg.Pool
     timeout: float = UPLOAD_TIMEOUT
     retry_delay: float = RETRY_DELAY
-    resolve: Callable[[set[str]], Awaitable[set[str]]] = resolve_valid_outputs
+    resolve: Callable[[set[str], str], Awaitable[set[str]]] = resolve_valid_outputs
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False)
-    _buffer: list[str] = field(default_factory=list, init=False)
+    _buffer: list[tuple[str, str]] = field(default_factory=list, init=False)
 
     @staticmethod
     def create(config: UploaderConfig, pool: asyncpg.Pool, **kwargs: Any) -> Uploader:
@@ -153,26 +162,31 @@ class Uploader:
     def name(self) -> str:
         return self.config.name
 
-    def enqueue_nowait(self, drv_path: str) -> None:
+    def enqueue_nowait(self, drv_path: str, store: str = "") -> None:
         """Best-effort upload of a .drv the build log reported as built;
         picked up by the worker on its next iteration."""
-        self._buffer.append(drv_path)
+        self._buffer.append((drv_path, store))
         self._wake.set()
 
-    def _take_buffer(self) -> list[str]:
-        paths, self._buffer = self._buffer, []
-        return paths
+    def _take_buffer(self) -> dict[str, list[str]]:
+        """Buffered paths by store."""
+        buffered, self._buffer = self._buffer, []
+        by_store: defaultdict[str, list[str]] = defaultdict(list)
+        for path, store in buffered:
+            by_store[store].append(path)
+        return by_store
 
-    def _command(self) -> tuple[list[str], dict[str, str]]:
+    def _command(self, store: str = "") -> tuple[list[str], dict[str, str]]:
         # No %(prop:..)s: one process spans many attributes.
         command = [interpolate(arg, {}) for arg in self.config.command]
         env = {
             **os.environ,
             **{k: interpolate(v, {}) for k, v in self.config.environment.items()},
+            **({"NIX_REMOTE": store} if store else {}),
         }
         return command, env
 
-    async def upload(self, paths: list[str]) -> UploadResult:
+    async def upload(self, paths: list[str], store: str = "") -> UploadResult:
         raise NotImplementedError
 
     async def run(self) -> None:
@@ -182,6 +196,7 @@ class Uploader:
 @dataclass
 class _Waiter:
     future: asyncio.Future[UploadResult]
+    store: str = ""
     # Highest queue row of this attribute; rows push in id order.
     last_id: int | None = None
 
@@ -192,17 +207,17 @@ class BatchUploader(Uploader):
 
     _waiters: list[_Waiter] = field(default_factory=list, init=False)
 
-    async def upload(self, paths: list[str]) -> UploadResult:
+    async def upload(self, paths: list[str], store: str = "") -> UploadResult:
         """Upload an attribute's final outputs and wait for the first verdict."""
         if not paths:
             return UploadResult(success=True, output="")
-        waiter = _Waiter(asyncio.get_running_loop().create_future())
+        waiter = _Waiter(asyncio.get_running_loop().create_future(), store)
         # Registered before the insert so a batch picking the rows up
         # while we still await the insert finds the waiter.
         self._waiters.append(waiter)
         try:
             ids = await q.enqueue_upload_paths(
-                self.pool, uploader=self.name, paths=paths
+                self.pool, uploader=self.name, store=store, paths=paths
             )
             waiter.last_id = max(ids)
             self._wake.set()
@@ -211,18 +226,18 @@ class BatchUploader(Uploader):
             if waiter in self._waiters:
                 self._waiters.remove(waiter)
 
-    def _settle(self, upto: int, result: UploadResult) -> None:
+    def _settle(self, store: str, upto: int, result: UploadResult) -> None:
         for w in list(self._waiters):
-            if w.last_id is not None and w.last_id <= upto:
+            if w.store == store and w.last_id is not None and w.last_id <= upto:
                 w.future.set_result(result)
                 self._waiters.remove(w)
 
     async def run(self) -> None:
         while True:
             self._wake.clear()
-            if buffered := self._take_buffer():
+            for store, paths in self._take_buffer().items():
                 await q.enqueue_upload_paths(
-                    self.pool, uploader=self.name, paths=buffered
+                    self.pool, uploader=self.name, store=store, paths=paths
                 )
             rows = await q.pending_upload_paths(
                 self.pool, uploader=self.name, limit=BATCH_LIMIT
@@ -230,9 +245,11 @@ class BatchUploader(Uploader):
             if not rows:
                 await self._wake.wait()
                 continue
+            store = rows[0].store
+            rows = [r for r in rows if r.store == store]
             ids = [r.id_ for r in rows]
             try:
-                result = await self._push({r.path for r in rows})
+                result = await self._push({r.path for r in rows}, store)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -248,19 +265,22 @@ class BatchUploader(Uploader):
                 await q.retry_upload_paths(
                     self.pool, ids=ids, max_attempts=MAX_ATTEMPTS
                 )
-            self._settle(max(ids), result)
+            self._settle(store, max(ids), result)
             if not result.success:
                 await asyncio.sleep(self.retry_delay)
 
-    async def _push(self, raw: set[str]) -> UploadResult:
-        paths = sorted(await self.resolve(raw))
+    async def _push(self, raw: set[str], store: str) -> UploadResult:
+        paths = sorted(await self.resolve(raw, store))
         if not paths:
             return UploadResult(success=True, output="")
         try:
-            command, env = self._command()
+            command, env = self._command(store)
         except InterpolationError as e:
             return UploadResult(success=False, output=str(e))
-        logger.info("uploading", extra={"uploader": self.name, "paths": len(paths)})
+        logger.info(
+            "uploading",
+            extra={"uploader": self.name, "paths": len(paths), "store": store},
+        )
         if self.config.paths_via == "stdin":
             rc, out = await _run(
                 command,
@@ -288,12 +308,12 @@ class StreamUploader(Uploader):
         default_factory=lambda: defaultdict(list), init=False
     )
 
-    async def upload(self, paths: list[str]) -> UploadResult:
+    async def upload(self, paths: list[str], store: str = "") -> UploadResult:
         loop = asyncio.get_running_loop()
         futures = [loop.create_future() for _ in paths]
         for p, fut in zip(paths, futures, strict=True):
             self._pending[p].append(fut)
-        self._buffer.extend(paths)
+        self._buffer.extend((p, store) for p in paths)
         self._wake.set()
         try:
             results = await asyncio.wait_for(asyncio.gather(*futures), self.timeout)
@@ -333,9 +353,12 @@ class StreamUploader(Uploader):
                 await stdin.drain()
             await self._wake.wait()
             self._wake.clear()
-            paths = sorted(await self.resolve(set(self._take_buffer())))
+            buffered = {p for group in self._take_buffer().values() for p in group}
+            paths = sorted(await self.resolve(buffered, ""))
             if paths:
-                await q.enqueue_upload_paths(self.pool, uploader=self.name, paths=paths)
+                await q.enqueue_upload_paths(
+                    self.pool, uploader=self.name, store="", paths=paths
+                )
 
     async def _run_child(self) -> None:
         command, env = self._command()
