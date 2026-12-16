@@ -288,14 +288,23 @@ def test_store_for_picks_per_repo_then_default() -> None:
     assert other.url == "grpc://farm:50051"
 
 
-def test_uploaders_conflict_with_build_store() -> None:
-    with pytest.raises(ValueError, match="cannot be combined"):
+@pytest.mark.parametrize(
+    ("store", "uploader", "error"),
+    [
+        ({"url": "ssh-ng://hub"}, {"paths_via": "stream"}, "stream uploaders"),
+        ({"url": "grpc://farm:50051", "oidc_audience": "farm"}, {}, "oidc_audience"),
+    ],
+)
+def test_uploaders_reject_build_stores_they_cannot_read(
+    store: dict[str, str], uploader: dict[str, str], error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
         Config.model_validate(
             {
                 "build_systems": ["x86_64-linux"],
                 "url": "https://ci.example.com",
-                "build_store": {"url": "grpc://farm:50051"},
-                "uploaders": [{"name": "u", "command": ["true"]}],
+                "build_store": store,
+                "uploaders": [{"name": "u", "command": ["true"], **uploader}],
             }
         )
 

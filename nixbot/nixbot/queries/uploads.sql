@@ -1,12 +1,12 @@
 -- Binary-cache upload queue (upload.py).
 
 -- name: EnqueueUploadPaths :many
-INSERT INTO upload_queue (uploader, path)
-SELECT sqlc.arg(uploader)::text, unnest(sqlc.arg(paths)::text[])
+INSERT INTO upload_queue (uploader, store, path)
+SELECT sqlc.arg(uploader)::text, sqlc.arg(store)::text, unnest(sqlc.arg(paths)::text[])
 RETURNING id;
 
 -- name: PendingUploadPaths :many
-SELECT id, path, attempts FROM upload_queue
+SELECT id, store, path, attempts FROM upload_queue
 WHERE uploader = $1
 ORDER BY id
 LIMIT $2;

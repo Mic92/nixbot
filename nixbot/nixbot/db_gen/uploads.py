@@ -34,19 +34,20 @@ if typing.TYPE_CHECKING:
 @dataclasses.dataclass()
 class PendingUploadPathsRow:
     id_: int
+    store: str
     path: str
     attempts: int
 
 
 ENQUEUE_UPLOAD_PATHS: typing.Final[str] = """-- name: EnqueueUploadPaths :many
 
-INSERT INTO upload_queue (uploader, path)
-SELECT $1::text, unnest($2::text[])
+INSERT INTO upload_queue (uploader, store, path)
+SELECT $1::text, $2::text, unnest($3::text[])
 RETURNING id
 """
 
 PENDING_UPLOAD_PATHS: typing.Final[str] = """-- name: PendingUploadPaths :many
-SELECT id, path, attempts FROM upload_queue
+SELECT id, store, path, attempts FROM upload_queue
 WHERE uploader = $1
 ORDER BY id
 LIMIT $2
@@ -122,13 +123,13 @@ class QueryResults[T]:
         return self._decode_hook(record)
 
 
-def enqueue_upload_paths(conn: ConnectionLike, *, uploader: str, paths: collections.abc.Sequence[str]) -> QueryResults[int]:
-    return QueryResults(conn, ENQUEUE_UPLOAD_PATHS, operator.itemgetter(0), uploader, paths)
+def enqueue_upload_paths(conn: ConnectionLike, *, uploader: str, store: str, paths: collections.abc.Sequence[str]) -> QueryResults[int]:
+    return QueryResults(conn, ENQUEUE_UPLOAD_PATHS, operator.itemgetter(0), uploader, store, paths)
 
 
 def pending_upload_paths(conn: ConnectionLike, *, uploader: str, limit: int) -> QueryResults[PendingUploadPathsRow]:
     def _decode_hook(row: asyncpg.Record) -> PendingUploadPathsRow:
-        return PendingUploadPathsRow(id_=row[0], path=row[1], attempts=row[2])
+        return PendingUploadPathsRow(id_=row[0], store=row[1], path=row[2], attempts=row[3])
 
     return QueryResults(conn, PENDING_UPLOAD_PATHS, _decode_hook, uploader, limit)
 

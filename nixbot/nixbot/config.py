@@ -457,10 +457,15 @@ class Config(BaseModel):
     http_listen: bool = False
 
     @model_validator(mode="after")
-    def _uploaders_need_local_outputs(self) -> Config:
-        # Outputs stay in the remote store.
-        if (self.build_store is not None or self.build_stores) and self.uploaders:
-            msg = "build_store and uploaders cannot be combined"
+    def _uploaders_can_read_build_stores(self) -> Config:
+        stores = [s for s in (self.build_store, *self.build_stores) if s is not None]
+        if not stores or not self.uploaders:
+            return self
+        if any(u.paths_via == "stream" for u in self.uploaders):
+            msg = "stream uploaders cannot be combined with build_store"
+            raise ValueError(msg)
+        if any(s.oidc_audience is not None for s in stores):
+            msg = "uploaders cannot read from a build_store with oidc_audience"
             raise ValueError(msg)
         return self
 
@@ -481,6 +486,11 @@ class Config(BaseModel):
             if store.serves(repo):
                 return store
         return self.build_store
+
+    def upload_store_for(self, repo: str) -> str:
+        """URL of `repo`'s build store, or '' for the local store."""
+        store = self.store_for(repo)
+        return store.url if store else ""
 
     @classmethod
     def load(cls, path: Path) -> Config:

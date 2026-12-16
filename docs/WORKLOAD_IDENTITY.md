@@ -119,8 +119,9 @@ with the old key.
 
 `services.nixbot.buildStore.url` runs
 `nix build --store <url> --eval-store auto` instead of building locally, for
-example against a nix-grpc-store farm. Outputs stay in that store, so it cannot
-be combined with `uploaders`.
+example against a nix-grpc-store farm. Outputs stay in that store, and batch
+`uploaders` read them from it with `NIX_REMOTE=<url>`. Stream uploaders and
+stores that set `oidcAudience` don't support this.
 
 The evaluation uses it too: `nix-eval-jobs` runs with `NIX_REMOTE=<url>` and
 `--eval-store daemon`, so import-from-derivation builds run in the store while

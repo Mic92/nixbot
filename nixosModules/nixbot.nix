@@ -318,8 +318,8 @@ in
         description = ''
           Build in this remote store (`nix build --store`) instead of the
           local one, including import-from-derivation builds during
-          evaluation. Outputs stay there, so this cannot be combined with
-          {option}`uploaders`.
+          evaluation. Outputs stay there; batch {option}`uploaders` read
+          them with `NIX_REMOTE` set to this store.
         '';
       };
 
@@ -939,9 +939,10 @@ in
       default = [ ];
       description = ''
         Binary-cache push commands. Each receives batches of store paths:
-        every derivation nixbot built locally (intermediates included) plus
-        each attribute's outputs. Pending paths survive restarts. Failures
-        are logged, never fail a build.
+        every derivation nixbot built (intermediates included) plus each
+        attribute's outputs. Paths built in a remote {option}`buildStore`
+        arrive with `NIX_REMOTE` set to it. Pending paths survive restarts.
+        Failures are logged, never fail a build.
       '';
       type = lib.types.listOf (
         lib.types.submodule {

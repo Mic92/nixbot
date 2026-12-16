@@ -688,7 +688,10 @@ class _OrchestratorExecutor:
             if job.build_dependencies_only
             else [p for p in job.outputs.values() if p]
         )
-        results = await asyncio.gather(*(u.upload(paths) for u in self.o.uploaders))
+        store = self.o.config.upload_store_for(self.event.repo.name)
+        results = await asyncio.gather(
+            *(u.upload(paths, store) for u in self.o.uploaders)
+        )
         for uploader, result in zip(self.o.uploaders, results, strict=True):
             await writer.write(
                 f"\nupload {uploader.name}: "
@@ -734,9 +737,11 @@ class _OrchestratorExecutor:
             await self.cancel_event.wait()
             attr_cancel.set()
 
+        upload_store = self.o.config.upload_store_for(self.event.repo.name)
+
         def on_built(drv: str) -> None:
             for uploader in self.o.uploaders:
-                uploader.enqueue_nowait(drv)
+                uploader.enqueue_nowait(drv, upload_store)
 
         mirror = asyncio.create_task(_mirror_build_cancel())
         try:
