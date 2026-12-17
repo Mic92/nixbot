@@ -119,8 +119,15 @@ with the old key.
 
 `services.nixbot.buildStore.url` runs
 `nix build --store <url> --eval-store auto` instead of building locally, for
-example against a nix-grpc-store farm. Outputs stay in that store, so it cannot
-be combined with `uploaders`.
+example against a nix-grpc-store farm. Outputs stay in that store. With
+`uploaders` configured, each attribute's outputs (not the intermediate
+derivations) are copied back into the local store and pushed from there. The
+copy comes from `buildStore.copyFrom`, a binary cache serving the store's
+outputs (e.g. harmonia), without the build token; its signing key must be in the
+local `trusted-public-keys`. Without `copyFrom` nixbot copies from
+`buildStore.url` itself, authenticated like the build, which works only if that
+store signs its outputs with a trusted key: nixbot is not a trusted Nix user, so
+unsigned paths are refused.
 
 The evaluation uses it too: `nix-eval-jobs` runs with `NIX_REMOTE=<url>` and
 `--eval-store daemon`, so import-from-derivation builds run in the store while

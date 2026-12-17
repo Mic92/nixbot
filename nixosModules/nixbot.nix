@@ -55,11 +55,13 @@ let
             url = cfg.buildStore.url;
             oidc_audience = cfg.buildStore.oidcAudience;
             credential_env = cfg.buildStore.credentialEnv;
+            copy_from = cfg.buildStore.copyFrom;
           };
       build_stores = lib.mapAttrsToList (repos: store: {
         inherit (store) url;
         oidc_audience = store.oidcAudience;
         credential_env = store.credentialEnv;
+        copy_from = store.copyFrom;
         repos = [ repos ];
       }) cfg.buildStore.perRepo;
       gitea =
@@ -318,8 +320,23 @@ in
         description = ''
           Build in this remote store (`nix build --store`) instead of the
           local one, including import-from-derivation builds during
-          evaluation. Outputs stay there, so this cannot be combined with
-          {option}`uploaders`.
+          evaluation. Outputs stay there; with {option}`uploaders` each
+          attribute's outputs are copied back (`nix copy --from`, see
+          {option}`buildStore.copyFrom`) so they can be pushed, which
+          needs them signed by a key in the local `trusted-public-keys`.
+        '';
+      };
+
+      copyFrom = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "https://cache.example.com";
+        description = ''
+          Binary cache serving the outputs of {option}`buildStore.url`,
+          to copy them back from for {option}`uploaders` without the
+          build token. Its key must be in the local `trusted-public-keys`.
+          Unset, outputs are copied from the build store itself, with the
+          build token, which works only if that store signs them.
         '';
       };
 
@@ -381,6 +398,11 @@ in
                 type = lib.types.str;
                 default = "NIX_GRPC_TOKEN_FILE";
                 description = "As {option}`buildStore.credentialEnv`, for this store.";
+              };
+              copyFrom = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                description = "As {option}`buildStore.copyFrom`, for this store.";
               };
             };
           }
@@ -940,8 +962,10 @@ in
       description = ''
         Binary-cache push commands. Each receives batches of store paths:
         every derivation nixbot built locally (intermediates included) plus
-        each attribute's outputs. Pending paths survive restarts. Failures
-        are logged, never fail a build.
+        each attribute's outputs. Attributes built in a
+        {option}`buildStore.url` store contribute only their outputs,
+        copied back into the local store first. Pending paths survive
+        restarts. Failures are logged, never fail a build.
       '';
       type = lib.types.listOf (
         lib.types.submodule {

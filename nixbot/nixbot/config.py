@@ -227,6 +227,9 @@ class BuildStoreConfig(BaseModel):
     oidc_audience: str | None = None
     # Environment variable that carries the token file path to nix.
     credential_env: str = "NIX_GRPC_TOKEN_FILE"
+    # Binary cache to copy outputs back from for the uploaders, without
+    # the token. None copies from `url` itself, with the token.
+    copy_from: str | None = None
 
     # Repositories this store serves, as "owner/repo" or an fnmatch
     # pattern ("owner/*"). Empty means every repository.
@@ -455,14 +458,6 @@ class Config(BaseModel):
     # Also bind the TCP port when a unix socket is configured. Off by
     # default because the TCP listener would bypass the TLS proxy.
     http_listen: bool = False
-
-    @model_validator(mode="after")
-    def _uploaders_need_local_outputs(self) -> Config:
-        # Outputs stay in the remote store.
-        if (self.build_store is not None or self.build_stores) and self.uploaders:
-            msg = "build_store and uploaders cannot be combined"
-            raise ValueError(msg)
-        return self
 
     @model_validator(mode="after")
     def _per_repo_stores_are_scoped(self) -> Config:

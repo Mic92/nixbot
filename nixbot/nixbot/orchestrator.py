@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     )
     from .repo_config import BranchConfig
     from .running_effect import RunningEffect
-    from .upload import Uploader
+    from .upload import Uploader, UploadResult
     from .workload_identity import EffectIdentity, IdentityIssuer
 
     GcrootRegistrar = Callable[[Path, str, str, str], Awaitable[None]]
@@ -120,6 +120,14 @@ class AttributeExecutor(Protocol):
         identity: EffectIdentity | None = None,
         store: BuildStoreConfig | None = None,
     ) -> BuildOutcome: ...
+
+    async def copy_outputs(
+        self,
+        job: NixEvalJobSuccess,
+        cwd: Path,
+        store: BuildStoreConfig,
+        identity: EffectIdentity | None = None,
+    ) -> UploadResult: ...
 
 
 @dataclass

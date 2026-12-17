@@ -43,6 +43,7 @@ from .build_scheduler import BuildFailure, BuildOutcome, DrvFailure
 from .gcroots import safe_attr_filename
 from .logstore import LogContainerWriter
 from .store_token import store_token_file
+from .upload import copy_from_store
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 
     from .config import BuildStoreConfig
     from .models import NixEvalJobSuccess
+    from .upload import UploadResult
     from .workload_identity import EffectIdentity, IdentityIssuer
 
 logger = logging.getLogger(__name__)
@@ -876,6 +878,24 @@ class NixBuildExecutor:
             return outcome
         finally:
             self.queue.release()
+
+    async def copy_outputs(
+        self,
+        job: NixEvalJobSuccess,
+        cwd: Path,
+        store: BuildStoreConfig,
+        identity: EffectIdentity | None = None,
+    ) -> UploadResult:
+        """Copy a remotely built attribute's outputs into the local store,
+        from the store's `copy_from` cache or else the store itself with a
+        token like its build's, rooted where a local build would have put
+        its out link."""
+        out_link = cwd / f"result-{safe_attr_filename(job.attr)}"
+        paths = [p for p in job.outputs.values() if p]
+        if store.copy_from is not None:
+            return await copy_from_store(store.copy_from, paths, out_link, None)
+        async with self._store_env(identity, store) as env:
+            return await copy_from_store(store.url, paths, out_link, env)
 
     @contextlib.asynccontextmanager
     async def _store_env(

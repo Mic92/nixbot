@@ -47,11 +47,13 @@ if TYPE_CHECKING:
     import asyncpg
 
     from .build_scheduler import CachedFailure, FailedBuildCache
+    from .config import BuildStoreConfig
     from .db import BuildRecord
     from .events import ChangeEvent
     from .gitrepo import FetchCredentials
     from .models import NixEvalJob
     from .orchestrator import Orchestrator
+    from .workload_identity import EffectIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -680,7 +682,11 @@ class _OrchestratorExecutor:
             return BuildOutcome.failure_no_cache
 
     async def _after_success(
-        self, job: NixEvalJobSuccess, writer: LogWriter
+        self,
+        job: NixEvalJobSuccess,
+        writer: LogWriter,
+        store: BuildStoreConfig | None,
+        identity: EffectIdentity,
     ) -> BuildOutcome:
         """Uploads (warn-only) and post-build steps for a built attribute."""
         paths = (
@@ -688,8 +694,26 @@ class _OrchestratorExecutor:
             if job.build_dependencies_only
             else [p for p in job.outputs.values() if p]
         )
-        results = await asyncio.gather(*(u.upload(paths) for u in self.o.uploaders))
-        for uploader, result in zip(self.o.uploaders, results, strict=True):
+        uploaders = self.o.uploaders
+        if paths and uploaders and store is not None:
+            # A remote build leaves its outputs in the build store; the
+            # uploaders push from the local one.
+            copied = await self.o.executor.copy_outputs(
+                job, self.worktree_path, store, identity
+            )
+            await writer.write(
+                f"\ncopy from build store: "
+                f"{'ok' if copied.success else 'failed'}\n".encode()
+            )
+            await writer.write(copied.output.encode())
+            if not copied.success:
+                logger.warning(
+                    "copy from build store failed",
+                    extra={"build_id": self.build_record.id_, "attr": job.attr},
+                )
+                uploaders = []
+        results = await asyncio.gather(*(u.upload(paths) for u in uploaders))
+        for uploader, result in zip(uploaders, results, strict=True):
             await writer.write(
                 f"\nupload {uploader.name}: "
                 f"{'ok' if result.success else 'failed'}\n".encode()
@@ -738,6 +762,8 @@ class _OrchestratorExecutor:
             for uploader in self.o.uploaders:
                 uploader.enqueue_nowait(drv)
 
+        store = self.o.config.store_for(self.event.repo.name)
+        identity = identity_from_event(self.event, "build", self.build_record.id_)
         mirror = asyncio.create_task(_mirror_build_cancel())
         try:
             async with self.o.open_log(self.build_record.id_, job.attr) as writer:
@@ -748,14 +774,13 @@ class _OrchestratorExecutor:
                     self.worktree_path,
                     attr_cancel,
                     on_start=mark_building,
-                    on_built=on_built if self.o.uploaders else None,
-                    identity=identity_from_event(
-                        self.event, "build", self.build_record.id_
-                    ),
-                    store=self.o.config.store_for(self.event.repo.name),
+                    # Intermediates of a remote build stay in its store.
+                    on_built=on_built if self.o.uploaders and store is None else None,
+                    identity=identity,
+                    store=store,
                 )
                 if outcome == BuildOutcome.success:
-                    outcome = await self._after_success(job, writer)
+                    outcome = await self._after_success(job, writer, store, identity)
         finally:
             mirror.cancel()
             self.o.attr_cancel_events.pop((self.build_record.id_, job.attr), None)

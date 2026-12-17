@@ -288,16 +288,17 @@ def test_store_for_picks_per_repo_then_default() -> None:
     assert other.url == "grpc://farm:50051"
 
 
-def test_uploaders_conflict_with_build_store() -> None:
-    with pytest.raises(ValueError, match="cannot be combined"):
-        Config.model_validate(
-            {
-                "build_systems": ["x86_64-linux"],
-                "url": "https://ci.example.com",
-                "build_store": {"url": "grpc://farm:50051"},
-                "uploaders": [{"name": "u", "command": ["true"]}],
-            }
-        )
+def test_uploaders_combine_with_build_store() -> None:
+    config = Config.model_validate(
+        {
+            "build_systems": ["x86_64-linux"],
+            "url": "https://ci.example.com",
+            "build_store": {"url": "grpc://farm:50051"},
+            "uploaders": [{"name": "u", "command": ["true"]}],
+        }
+    )
+    assert config.store_for("o/r") is not None
+    assert [u.name for u in config.uploaders] == ["u"]
 
 
 def test_is_transient_error() -> None:
@@ -1115,3 +1116,93 @@ cat "$FARM_TOKEN" >> {seen}; echo >> {seen}
     assert claims["aud"] == "nix-farm"
     assert claims["sub"] == "repo:github:acme/widgets:ref:refs/heads/main"
     assert not list(tmp_path.glob("nixbot-token-*"))
+
+
+async def test_copy_outputs_from_build_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outputs come back from the build store with a build token,
+    rooted at the attribute's out link in the worktree."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    seen = tmp_path / "seen"
+    script = bindir / "nix"
+    script.write_text(
+        f"""#!/bin/sh
+echo "$@" > {seen}
+cat "$FARM_TOKEN" >> {seen}
+echo copied
+"""
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    issuer = make_issuer(tmp_path)
+    store = BuildStoreConfig(
+        url="grpc://farm:50051", oidc_audience="nix-farm", credential_env="FARM_TOKEN"
+    )
+    executor = NixBuildExecutor(
+        FairScheduler(1), BuildSettings(log_dir=tmp_path, issuer=issuer)
+    )
+    result = await executor.copy_outputs(
+        mk_job("pkgs.hello"), tmp_path, store, push_identity(effect="build")
+    )
+    assert result.success
+    assert result.output == "copied\n"
+    args, token = seen.read_text().split("\n", 1)
+    assert args.split() == [
+        "--extra-experimental-features",
+        "nix-command",
+        "copy",
+        "--from",
+        "grpc://farm:50051",
+        "--out-link",
+        str(tmp_path / "result-pkgs.hello"),
+        "/nix/store/pkgs.hello-out",
+    ]
+    claims = decode(issuer, token)
+    assert claims["effect"] == "build"
+    assert claims["aud"] == "nix-farm"
+
+
+async def test_copy_outputs_from_copy_from_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With copy_from the outputs come from that binary cache, without
+    a build token: none is minted or passed to nix."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    seen = tmp_path / "seen"
+    script = bindir / "nix"
+    script.write_text(
+        f"""#!/bin/sh
+echo "$@" > {seen}
+echo "${{FARM_TOKEN-unset}}" >> {seen}
+"""
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.delenv("FARM_TOKEN", raising=False)
+    store = BuildStoreConfig(
+        url="grpcs://farm:50051",
+        oidc_audience="nix-farm",
+        credential_env="FARM_TOKEN",
+        copy_from="https://cache.example.com",
+    )
+    # No issuer: minting a token would raise.
+    executor = NixBuildExecutor(FairScheduler(1), BuildSettings(log_dir=tmp_path))
+    result = await executor.copy_outputs(
+        mk_job("pkgs.hello"), tmp_path, store, push_identity(effect="build")
+    )
+    assert result.success
+    args, token = seen.read_text().splitlines()
+    assert args.split() == [
+        "--extra-experimental-features",
+        "nix-command",
+        "copy",
+        "--from",
+        "https://cache.example.com",
+        "--out-link",
+        str(tmp_path / "result-pkgs.hello"),
+        "/nix/store/pkgs.hello-out",
+    ]
+    assert token == "unset"

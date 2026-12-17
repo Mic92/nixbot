@@ -35,6 +35,7 @@ from nixbot.models import CacheStatus
 from nixbot.nix_eval import EvalError, EvalResult, EvalSettings
 from nixbot.orchestrator import AttributeExecutor, EvalRunnerLike, Orchestrator
 from nixbot.recovery import fail_interrupted_effects
+from nixbot.upload import UploadResult
 from nixbot.work_queue import WorkItem, WorkQueue
 
 from .support import (
@@ -118,6 +119,9 @@ class FakeExecutor:
     # When set, builds wait on this gate (for in-flight tests).
     gate: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
+    # (attr, store url, credential env) per copy back from a build store.
+    copies: list[tuple[str, str, str]] = field(default_factory=list)
+    copy_ok: bool = True
 
     async def build_attribute(  # noqa: PLR0913
         self,
@@ -140,6 +144,30 @@ class FakeExecutor:
             await self.gate.wait()
         await log_writer.write(b"fake build output\n")
         return self.outcomes.get(job.attr, BuildOutcome.success)
+
+    async def copy_outputs(
+        self,
+        job: NixEvalJobSuccess,
+        cwd: Path,
+        store: BuildStoreConfig,
+        identity: EffectIdentity | None = None,
+    ) -> UploadResult:
+        self.copies.append((job.attr, store.url, store.credential_env))
+        return UploadResult(success=self.copy_ok, output="")
+
+
+@dataclass
+class FakeUploader:
+    name: str = "cache"
+    uploaded: list[str] = field(default_factory=list)
+    enqueued: list[str] = field(default_factory=list)
+
+    def enqueue_nowait(self, drv_path: str) -> None:
+        self.enqueued.append(drv_path)
+
+    async def upload(self, paths: list[str]) -> UploadResult:
+        self.uploaded.extend(paths)
+        return UploadResult(success=True, output="")
 
 
 @dataclass
@@ -336,6 +364,74 @@ async def test_per_repo_build_store_reaches_the_executor(
     )
     await orchestrator.handle_change_event(event)
     assert [s.url for s in executor.stores if s] == ["ssh-ng://nixbot@hub"]
+
+
+@pytest.mark.parametrize(
+    ("name", "store", "copy_ok", "copies", "uploaded"),
+    [
+        # Built remotely: outputs come back from that store, then upload.
+        (
+            "copied",
+            BuildStoreConfig(url="grpc://farm:50051", credential_env="FARM_TOKEN"),
+            True,
+            [("a", "grpc://farm:50051", "FARM_TOKEN")],
+            ["/nix/store/a-out"],
+        ),
+        # A failed copy skips the uploads but not the build.
+        (
+            "copy-failed",
+            BuildStoreConfig(url="grpc://farm:50051"),
+            False,
+            [("a", "grpc://farm:50051", "NIX_GRPC_TOKEN_FILE")],
+            [],
+        ),
+        # Built locally: nothing to copy.
+        ("built-locally", None, True, [], ["/nix/store/a-out"]),
+    ],
+)
+async def test_build_store_outputs_reach_uploaders(  # noqa: PLR0913
+    make_env: EnvFactory,
+    upstream: Path,
+    pool: asyncpg.Pool,
+    name: str,
+    store: BuildStoreConfig | None,
+    copy_ok: bool,
+    copies: list[tuple[str, str, str]],
+    uploaded: list[str],
+) -> None:
+    executor = FakeExecutor(copy_ok=copy_ok)
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), executor, name=name
+    )
+    orchestrator.config.build_store = store
+    uploader = FakeUploader()
+    orchestrator.uploaders = [uploader]  # type: ignore[list-item]
+    build = await orchestrator.handle_change_event(
+        ChangeEvent(
+            repo=project, branch="main", commit_sha=git(upstream, "rev-parse", "HEAD")
+        )
+    )
+    assert build is not None
+    assert executor.copies == copies
+    assert uploader.uploaded == uploaded
+    assert await attribute_statuses(pool, build.id_) == {"a": "succeeded"}
+
+
+async def test_build_store_without_uploaders_copies_nothing(
+    make_env: EnvFactory, upstream: Path
+) -> None:
+    executor = FakeExecutor()
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), executor, name="no-uploaders"
+    )
+    orchestrator.config.build_store = BuildStoreConfig(url="grpc://farm:50051")
+    await orchestrator.handle_change_event(
+        ChangeEvent(
+            repo=project, branch="main", commit_sha=git(upstream, "rev-parse", "HEAD")
+        )
+    )
+    assert executor.built == ["a"]
+    assert executor.copies == []
 
 
 @pytest.fixture

@@ -3,7 +3,8 @@
 Every locally built derivation (intermediates included) and each
 attribute's final outputs land in `upload_queue` so a restart loses
 nothing. Intermediates arrive as .drv paths and silently drop out when
-their outputs are invalid (the derivation failed).
+their outputs are invalid (the derivation failed). Attributes built in a
+remote store have their outputs copied back first (copy_from_store).
 
 Batch uploaders run one push over whatever accumulated. Stream
 uploaders keep one long-running child (`niks3 push --stdin`) that
@@ -28,6 +29,7 @@ from .post_build import InterpolationError, interpolate
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from pathlib import Path
 
     import asyncpg
 
@@ -132,6 +134,31 @@ async def resolve_valid_outputs(paths: set[str]) -> set[str]:
             continue
         valid |= parse_path_info(stdout)
     return valid
+
+
+async def copy_from_store(
+    store_url: str,
+    paths: list[str],
+    out_link: Path,
+    env: dict[str, str] | None,
+) -> UploadResult:
+    """Copy outputs of a remote build into the local store for the
+    uploaders. The out link roots them like a local build's."""
+    rc, out = await _run(
+        [
+            "nix",
+            "--extra-experimental-features",
+            "nix-command",
+            "copy",
+            "--from",
+            store_url,
+            "--out-link",
+            str(out_link),
+            *paths,
+        ],
+        env=env,
+    )
+    return UploadResult(success=rc == 0, output=out)
 
 
 @dataclass
