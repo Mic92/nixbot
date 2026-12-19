@@ -45,6 +45,7 @@ from nixbot.web.logs import (
     render_log_lines,
     strip_ansi,
 )
+from nixbot.web.metrics import _Gauges
 from nixbot.web.queries import PAGE_SIZE
 from nixbot.web.state_routes import create_state_router
 from nixbot.web.task_routes import create_task_router
@@ -490,6 +491,17 @@ def test_project_rows_fragment_filters(client: WebHarness) -> None:
     branch = client.get("/repos/github/acme/widget/rows?before=999999&ref=feature")
     assert branch.text.count("data-id=") == 1
     assert ">#3<" in branch.text
+
+
+@pytest.mark.parametrize(
+    ("value", "escaped"),
+    [("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"), ('\\"\n', '\\\\\\"\\n')],
+)
+def test_metrics_escape_label_values(value: str, escaped: str) -> None:
+    gauges = _Gauges()
+    gauges.add("example", "Label escaping.", [({"pattern": value}, 1)])
+    assert gauges.lines[-1] == f'nixbot_example{{pattern="{escaped}"}} 1'
+    assert len("\n".join(gauges.lines).splitlines()) == 3
 
 
 def test_metrics_are_gauges(client: WebHarness) -> None:

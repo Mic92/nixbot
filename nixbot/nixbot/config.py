@@ -23,6 +23,7 @@ from pydantic import (
     ConfigDict,
     Field,
     GetCoreSchemaHandler,
+    PrivateAttr,
     field_validator,
     model_validator,
 )
@@ -350,6 +351,30 @@ class BranchConfigDict(dict[str, BranchConfig]):
         return self.check_lookup(default_branch, branch, lambda bc: bc.update_outputs)
 
 
+class GatedEffectLane(BaseModel):
+    """One admission lane for effect checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pattern: str
+    # How many checks matching `pattern` may run at once. 1 serializes them.
+    concurrency: int = Field(default=1, ge=1)
+    _compiled_pattern: re.Pattern[str] = PrivateAttr()
+
+    @property
+    def compiled_pattern(self) -> re.Pattern[str]:
+        return self._compiled_pattern
+
+    @model_validator(mode="after")
+    def _compile_pattern(self) -> GatedEffectLane:
+        try:
+            self._compiled_pattern = re.compile(self.pattern)
+        except re.error as e:
+            msg = f"invalid regex {self.pattern!r}: {e}"
+            raise ValueError(msg) from e
+        return self
+
+
 class Config(BaseModel):
     """Top-level configuration for the nixbot service."""
 
@@ -394,6 +419,21 @@ class Config(BaseModel):
     eval_writable_paths: list[Path] = []
     # Global cap on concurrent attribute builds; None = derive from CPU count.
     build_concurrency: int | None = None
+    # Admission lanes alongside eval_concurrency/build_concurrency
+    # (not an effects_* runner setting). Regex search is unanchored: use ^/$
+    # when needed. First matching lane wins; an empty list disables gating.
+    # Slots are process-local to the single work dispatcher.
+    gated_effect_lanes: list[GatedEffectLane] = []
+
+    @field_validator("gated_effect_lanes", mode="before")
+    @classmethod
+    def _expand_lane_strings(cls, lanes: Any) -> Any:
+        if isinstance(lanes, list):
+            return [
+                {"pattern": lane} if isinstance(lane, str) else lane for lane in lanes
+            ]
+        return lanes
+
     build_store: BuildStoreConfig | None = None
     # Stores for individual repositories, consulted before `build_store`.
     build_stores: list[BuildStoreConfig] = []

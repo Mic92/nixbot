@@ -379,14 +379,21 @@ async def instantiate_effect_deps(
     )
 
 
+def _report_stage(opts: EffectsOptions, stage: str) -> None:
+    if opts.on_stage is not None:
+        opts.on_stage(stage)
+
+
 async def check_effect(opts: EffectsOptions, effect: str) -> None:
     """Build an onPush effect's dependencies without running it."""
     with_gcroot = _with_gcroot()
     async with with_gcroot as gcroot:
+        _report_stage(opts, "evaluating")
         drv = await instantiate_effect_deps(
             f"let e = ({await effect_function(opts)}).{effect}; in", opts, gcroot
         )
         if drv:
+            _report_stage(opts, "building")
             await build_derivation(drv, opts)
 
 
@@ -396,6 +403,7 @@ async def check_scheduled_effect(
     """Build an onSchedule effect's dependencies without running it."""
     with_gcroot = _with_gcroot()
     async with with_gcroot as gcroot:
+        _report_stage(opts, "evaluating")
         drv = await instantiate_effect_deps(
             f"let e = ({await scheduled_effect_function(opts)})"
             f".{schedule}.outputs.effects.{effect}; in",
@@ -403,6 +411,7 @@ async def check_scheduled_effect(
             gcroot,
         )
         if drv:
+            _report_stage(opts, "building")
             await build_derivation(drv, opts)
 
 
@@ -410,12 +419,14 @@ async def check_event_effect(opts: EffectsOptions, kind: str, effect: str) -> No
     """Build an onEvent effect's dependencies without running it."""
     with_gcroot = _with_gcroot()
     async with with_gcroot as gcroot:
+        _report_stage(opts, "evaluating")
         drv = await instantiate_effect_deps(
             f"let e = ({await event_effect_function(opts, kind)}).{effect}; in",
             opts,
             gcroot,
         )
         if drv:
+            _report_stage(opts, "building")
             await build_derivation(drv, opts)
 
 

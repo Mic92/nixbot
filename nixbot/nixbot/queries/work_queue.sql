@@ -10,11 +10,11 @@ WHERE status = 'pending'
 DO NOTHING
 RETURNING id;
 
--- name: EnqueueEffectItems :exec
+-- name: EnqueueEffectItems :many
 -- One queue item per effect. dedup_keys parallels names: a per-effect
 -- key, or a shared lock key for effects that declared a lock.
 -- The jsonb payloads are built server-side so their canonical text
--- form matches what the dedup index hashes.
+-- form matches what the dedup index hashes. Returns only inserted rows.
 INSERT INTO work_queue (kind, dedup_key, payload)
 SELECT 'effect', u.dedup_key,
        jsonb_build_object('build_id', sqlc.arg(build_id)::bigint,
@@ -26,7 +26,62 @@ FROM (SELECT unnest(sqlc.arg(names)::text[]) AS name,
 ORDER BY u.name
 ON CONFLICT (kind, dedup_key, md5(payload::text))
 WHERE status = 'pending'
-DO NOTHING;
+DO NOTHING
+RETURNING id, payload;
+
+-- name: PendingWorkCandidates :many
+-- Read-only admission hints for currently queue-eligible work, keyset-paged
+-- by (created_at, id). ClaimCandidateWorkItem rechecks the same eligibility
+-- predicates. A candidate hint alone never claims work.
+SELECT w.id, w.kind, w.payload, w.created_at
+FROM work_queue w
+WHERE w.status = 'pending'
+  AND (w.not_before IS NULL OR w.not_before <= now())
+  AND (sqlc.narg(after_created_at)::timestamptz IS NULL
+       OR (w.created_at, w.id) > (sqlc.narg(after_created_at)::timestamptz,
+                                   sqlc.arg(after_id)::bigint))
+  AND NOT EXISTS (
+    SELECT 1 FROM work_queue r
+    WHERE r.dedup_key = w.dedup_key
+      AND (r.status = 'running'
+           OR (r.status = 'pending'
+               AND (r.created_at, r.id) < (w.created_at, w.id)))
+  )
+  AND NOT (w.kind = 'effect' AND EXISTS (
+    SELECT 1 FROM effect_runs e
+    JOIN effect_runs d ON d.build_id = e.build_id AND d.kind = 'push'
+        AND d.name IN (SELECT jsonb_array_elements_text(e.deps))
+    WHERE e.build_id = (w.payload->>'build_id')::bigint
+      AND e.kind = 'push' AND w.payload->>'kind' = 'push'
+      AND e.name = w.payload->>'name'
+      AND d.status IN ('pending', 'running')
+  ))
+  AND NOT (
+    w.kind = 'change'
+    AND w.payload->>'pr_number' IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM projects j
+      WHERE j.forge = w.payload->>'forge'
+        AND j.forge_repo_id = w.payload->>'forge_repo_id'
+        AND j.default_branch = w.payload->>'branch'
+    )
+    AND (
+      w.created_at > now() - interval '10 seconds'
+      OR EXISTS (
+        SELECT 1 FROM work_queue b
+        WHERE b.kind = 'change'
+          AND b.status IN ('pending', 'running')
+          AND b.payload->>'forge' = w.payload->>'forge'
+          AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
+          AND (b.payload->>'head_in_base_repo')::boolean
+          AND b.payload->>'head_ref' = w.payload->>'branch'
+          -- Bounds PRs based on each other, which would wait forever.
+          AND b.created_at > now() - interval '1 hour'
+      )
+    )
+  )
+ORDER BY w.created_at, w.id
+LIMIT 32;
 
 -- name: ClaimNextWorkItem :one
 -- Items sharing a dedup key are strict FIFO: one running at a time,
@@ -90,6 +145,61 @@ WHERE id = (
 )
 RETURNING id, kind, dedup_key, payload, attempts;
 
+-- name: ClaimCandidateWorkItem :one
+-- Claim exactly one admission candidate, rechecking the same eligibility
+-- predicates as ClaimNextWorkItem. A candidate hint alone never claims work.
+UPDATE work_queue SET status = 'running', claimed_at = now()
+WHERE id = (
+    SELECT id FROM work_queue w
+    WHERE w.status = 'pending'
+      AND w.id = sqlc.arg(candidate_id)::bigint
+      AND (w.not_before IS NULL OR w.not_before <= now())
+      AND NOT EXISTS (
+        SELECT 1 FROM work_queue r
+        WHERE r.dedup_key = w.dedup_key
+          AND (r.status = 'running'
+               OR (r.status = 'pending'
+                   AND (r.created_at, r.id) < (w.created_at, w.id)))
+      )
+      AND NOT (w.kind = 'effect' AND EXISTS (
+        SELECT 1 FROM effect_runs e
+        JOIN effect_runs d ON d.build_id = e.build_id AND d.kind = 'push'
+            AND d.name IN (SELECT jsonb_array_elements_text(e.deps))
+        WHERE e.build_id = (w.payload->>'build_id')::bigint
+          AND e.kind = 'push' AND w.payload->>'kind' = 'push'
+          AND e.name = w.payload->>'name'
+          AND d.status IN ('pending', 'running')
+      ))
+      AND NOT (
+        w.kind = 'change'
+        AND w.payload->>'pr_number' IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM projects j
+          WHERE j.forge = w.payload->>'forge'
+            AND j.forge_repo_id = w.payload->>'forge_repo_id'
+            AND j.default_branch = w.payload->>'branch'
+        )
+        AND (
+          w.created_at > now() - interval '10 seconds'
+          OR EXISTS (
+            SELECT 1 FROM work_queue b
+            WHERE b.kind = 'change'
+              AND b.status IN ('pending', 'running')
+              AND b.payload->>'forge' = w.payload->>'forge'
+              AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
+              AND (b.payload->>'head_in_base_repo')::boolean
+              AND b.payload->>'head_ref' = w.payload->>'branch'
+              -- Bounds PRs based on each other, which would wait forever.
+              AND b.created_at > now() - interval '1 hour'
+          )
+        )
+      )
+    ORDER BY w.created_at, w.id
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+RETURNING id, kind, dedup_key, payload, attempts;
+
 -- name: FinishWorkItem :exec
 UPDATE work_queue
 SET status = $2, error = sqlc.narg(error), finished_at = now()
@@ -102,6 +212,27 @@ UPDATE work_queue w SET status = 'pending', claimed_at = NULL,
     attempts = w.attempts + 1, error = sqlc.arg(error)::text,
     not_before = now() + make_interval(secs => sqlc.arg(delay)::double precision)
 WHERE w.id = sqlc.arg(id)::bigint AND NOT EXISTS (
+    SELECT 1 FROM work_queue p
+    WHERE p.kind = w.kind AND p.dedup_key = w.dedup_key
+      AND md5(p.payload::text) = md5(w.payload::text)
+      AND p.status = 'pending' AND p.id <> w.id
+);
+
+-- name: ReleaseUnstartedWork :execrows
+-- Cancellation before execution does not consume an attempt. A concurrently
+-- enqueued identical pending intent can still win the unique-index race.
+UPDATE work_queue w SET status = 'pending', claimed_at = NULL
+WHERE w.id = sqlc.arg(id)::bigint AND w.status = 'running' AND NOT EXISTS (
+    SELECT 1 FROM work_queue p
+    WHERE p.kind = w.kind AND p.dedup_key = w.dedup_key
+      AND md5(p.payload::text) = md5(w.payload::text)
+      AND p.status = 'pending' AND p.id <> w.id
+);
+
+-- name: FailSupersededUnstartedWork :execrows
+UPDATE work_queue w SET status = 'failed', finished_at = now(),
+    error = 'unstarted; superseded by pending intent'
+WHERE w.id = sqlc.arg(id)::bigint AND w.status = 'running' AND EXISTS (
     SELECT 1 FROM work_queue p
     WHERE p.kind = w.kind AND p.dedup_key = w.dedup_key
       AND md5(p.payload::text) = md5(w.payload::text)

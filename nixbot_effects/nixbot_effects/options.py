@@ -56,6 +56,8 @@ class EffectsOptions:
     event: tuple[str, dict[str, Any]] | None = None
     # Line-wise sink for all child output (nix eval, bwrap, the effect).
     log: LogWrite | None = None
+    # Optional check-stage callback (evaluating, building) for structured logs.
+    on_stage: Callable[[str], None] | None = None
     debug: bool = False
     # Refresh flake metadata by default so remote flake refs always resolve
     # to the latest revision instead of a stale cached one.

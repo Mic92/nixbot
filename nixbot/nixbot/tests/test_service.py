@@ -7,15 +7,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
+import logging
 import socket
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pytest
+from nixbot_effects import EffectError
 
-from nixbot import restart_dispatch
+from nixbot import effect_checks, restart_dispatch
+from nixbot import service as service_module
 from nixbot.bootstrap import _startup, build_service, run_service
 from nixbot.config import (
     PrApprovalConfig,
@@ -25,13 +30,18 @@ from nixbot.config import (
 )
 from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
-from nixbot.events import BuildResult, NullStatusReporter
+from nixbot.events import BuildResult, ChangeEvent, NullStatusReporter
 from nixbot.forge import DiscoveredRepo
 from nixbot.schedule_runner import scheduled_worktree_id
 from nixbot.schedules import DueEffect, ScheduleWhen
 from nixbot.status import CommitStatusStore, PostedStatus, StatusState
 from nixbot.webhooks import ChangeRequest, CheckRerequested, PrApproved, PrClosed
-from nixbot.work_queue import MAX_WORK_ATTEMPTS
+from nixbot.work_queue import (
+    MAX_WORK_ATTEMPTS,
+    TransientError,
+    WorkItem,
+    WorkQueue,
+)
 
 from .support import (
     FakeGitlab,
@@ -111,6 +121,2270 @@ def capture_resume(service: CIService) -> list[int]:
 
     service.orchestrator.rerun_pending_attributes = fake_resume  # type: ignore[method-assign, assignment]
     return build_ids
+
+
+async def insert_pending_check(service: CIService, name: str) -> tuple[int, Any]:
+    """Create a project, build and pending check effect_runs row."""
+    project = await insert_project(service.pool, f"flow-{name.replace('.', '-')}")
+    build_id = await insert_build(service.pool, project)
+    await service.pool.execute(
+        "INSERT INTO effect_runs (project_id, build_id, kind, name, status) "
+        "VALUES ($1, $2, 'check', $3, 'pending')",
+        project,
+        build_id,
+        name,
+    )
+    build = await builds_q.get_build(service.pool, id_=build_id)
+    assert build is not None
+    return project, build
+
+
+def metric_samples(text: str) -> dict[str, float]:
+    """Read these scalar gauge fixtures, retaining raw escaped label text."""
+    rows = [
+        line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#")
+    ]
+    samples = {key: float(value) for key, value in rows}
+    assert len(samples) == len(rows)  # No duplicate label sets in a scrape.
+    return samples
+
+
+def lane_value(samples: dict[str, float], metric: str, pattern: str) -> float:
+    # JSON quoting matches Prometheus for the backslash/quote/newline fixtures
+    # here, not for arbitrary control characters such as tabs.
+    return samples[
+        f"nixbot_effect_check_lane_{metric}{{pattern={json.dumps(pattern)}}}"
+    ]
+
+
+def log_extra(record: logging.LogRecord, *names: str) -> tuple[Any, ...]:
+    values = vars(record)
+    return tuple(values[name] for name in names)
+
+
+def assert_lane_values(
+    samples: dict[str, float], pattern: str, expected: dict[str, float]
+) -> None:
+    assert {name: lane_value(samples, name, pattern) for name in expected} == expected
+
+
+async def test_gated_drain_work_updates_execution_metrics(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [10.0, 1000.0]
+    monkeypatch.setattr(
+        service_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[1]),
+    )
+    service, _ = await make_service(gated_effect_lanes=["^push"])
+    queue = WorkQueue(service.pool)
+    lane = service.effect_check_lanes.lanes[0]
+    await queue.enqueue("effect", "drain", {"kind": "check", "name": "push.deploy"})
+    seen: list[str] = []
+
+    async def run(item: WorkItem) -> None:
+        assert lane.active == 1
+        assert lane.last_completed_timestamp == 0
+        clock[:] = [20.0, 2000.0]
+        assert lane.oldest_active_age_seconds == 10
+        seen.append(item.dedup_key)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        await service.drain_work()
+        assert seen == ["drain"]
+        assert (
+            lane.active,
+            lane.oldest_active_age_seconds,
+            lane.last_completed_timestamp,
+        ) == (0, 0, 2000)
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'drain'"
+            )
+            == "done"
+        )
+    finally:
+        await service.aclose()
+
+
+async def test_configured_effect_check_lanes_are_logged(
+    make_service: ServiceFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await make_service(
+            gated_effect_lanes=[
+                {"pattern": r"^foo[.]", "concurrency": 2},
+                r"^bar[.]",
+            ]
+        )
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check admission lanes configured"
+    ]
+    assert len(records) == 1
+    assert vars(records[0])["lanes"] == [
+        {"pattern": r"^foo[.]", "concurrency": 2},
+        {"pattern": r"^bar[.]", "concurrency": 1},
+    ]
+
+
+async def test_enqueued_effect_checks_are_logged(
+    service: CIService, caplog: pytest.LogCaptureFixture
+) -> None:
+    project = await insert_project(service.pool, "queued-checks")
+    try:
+        build_id = await insert_build(service.pool, project)
+        build = await builds_q.get_build(service.pool, id_=build_id)
+        assert build is not None
+        names = ["push.deploy", "schedule.nightly.gc"]
+        with caplog.at_level(logging.INFO, logger="nixbot.effect_checks"):
+            await effect_checks.enqueue_checks(
+                service.orchestrator,
+                cast("ChangeEvent", SimpleNamespace()),
+                build,
+                names,
+            )
+        work_ids = {
+            row["name"]: row["id"]
+            for row in await service.pool.fetch(
+                "SELECT id, payload->>'name' AS name FROM work_queue"
+            )
+        }
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "nixbot.effect_checks"
+            and record.getMessage() == "effect check queued"
+        ]
+        assert sorted(
+            log_extra(record, "work_id", "build_id", "check") for record in records
+        ) == sorted((work_ids[name], build_id, name) for name in names)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="nixbot.effect_checks"):
+            await effect_checks.enqueue_checks(
+                service.orchestrator,
+                cast("ChangeEvent", SimpleNamespace()),
+                build,
+                names,
+            )
+        assert not [
+            record
+            for record in caplog.records
+            if record.getMessage() == "effect check queued"
+        ]
+    finally:
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+
+
+async def test_gated_lane_logs_check_start_and_finish(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [10.0, 1000.0]
+    monkeypatch.setattr(
+        service_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[1]),
+    )
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": r"^push[.]", "concurrency": 2}]
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue(
+        "effect",
+        "build-42-check-push.deploy",
+        {"build_id": 42, "kind": "check", "name": "push.deploy"},
+    )
+    work_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1",
+        "build-42-check-push.deploy",
+    )
+
+    async def run(item: WorkItem) -> None:
+        clock[0] = 12.5
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.drain_work()
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage()
+        in (
+            "effect check lane work admitted",
+            "effect check lane work started",
+            "effect check lane work finished",
+        )
+    ]
+    assert [record.getMessage() for record in records] == [
+        "effect check lane work admitted",
+        "effect check lane work started",
+        "effect check lane work finished",
+    ]
+    admitted, started, finished = records
+    assert log_extra(admitted, "work_id", "build_id", "check", "pattern") == (
+        work_id,
+        42,
+        "push.deploy",
+        r"^push[.]",
+    )
+    assert log_extra(started, "work_id", "build_id", "check", "pattern") == (
+        work_id,
+        42,
+        "push.deploy",
+        r"^push[.]",
+    )
+    assert log_extra(
+        finished,
+        "work_id",
+        "build_id",
+        "check",
+        "pattern",
+        "outcome",
+        "duration_seconds",
+    ) == (work_id, 42, "push.deploy", r"^push[.]", "completed", 2.5)
+    for record in records:
+        assert "capacity" not in vars(record)
+        assert "active" not in vars(record)
+
+
+async def test_gated_dispatch_failure_logs_check_context(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue(
+        "effect",
+        "build-7-check-push.deploy",
+        {"build_id": 7, "kind": "check", "name": "push.deploy"},
+    )
+    work_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1",
+        "build-7-check-push.deploy",
+    )
+
+    async def run(item: WorkItem) -> None:
+        msg = "dispatch failed"
+        raise RuntimeError(msg)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.drain_work()
+    failed = next(
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service" and record.getMessage() == "work item failed"
+    )
+    assert log_extra(failed, "work_id", "build_id", "check", "pattern") == (
+        work_id,
+        7,
+        "push.deploy",
+        "deploy",
+    )
+    finished = next(
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work finished"
+    )
+    assert vars(finished)["outcome"] == "failed"
+
+
+async def test_gated_dispatch_outcome_reports_retry_and_give_up(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue(
+        "effect", "retry", {"build_id": 1, "kind": "check", "name": "deploy"}
+    )
+    work_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1", "retry"
+    )
+
+    async def run(item: WorkItem) -> None:
+        msg = "later"
+        raise TransientError(msg, retry_after=3600)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.drain_work()
+    finished = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work finished"
+    ]
+    assert len(finished) == 1
+    assert log_extra(
+        finished[0], "work_id", "build_id", "check", "pattern", "outcome"
+    ) == (work_id, 1, "deploy", "deploy", "retried")
+    row = await service.pool.fetchrow(
+        "SELECT status, attempts FROM work_queue WHERE id = $1", work_id
+    )
+    assert (row["status"], row["attempts"]) == ("pending", 1)
+
+    await service.pool.execute(
+        "UPDATE work_queue SET attempts = $1, not_before = now() WHERE id = $2",
+        MAX_WORK_ATTEMPTS - 1,
+        work_id,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.drain_work()
+    finished = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work finished"
+    ]
+    assert len(finished) == 1
+    assert vars(finished[0])["outcome"] == "failed"
+    row = await service.pool.fetchrow(
+        "SELECT status, attempts FROM work_queue WHERE id = $1", work_id
+    )
+    assert (row["status"], row["attempts"]) == (
+        "failed",
+        MAX_WORK_ATTEMPTS - 1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("check_name", "backend_method"),
+    [
+        ("push.deploy", "check_effect"),
+        ("pull_request.deploy", "check_event_effect"),
+        ("schedule.nightly.gc", "check_scheduled_effect"),
+    ],
+)
+async def test_effect_check_runner_logs_stage_progress_and_outcome(  # noqa: PLR0913, PLR0915
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    check_name: str,
+    backend_method: str,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": ".", "concurrency": 2}]
+    )
+    project, build = await insert_pending_check(service, check_name)
+    queue = WorkQueue(service.pool)
+    dedup_key = f"build-{build.id_}-check-{check_name}"
+    await queue.enqueue(
+        "effect",
+        dedup_key,
+        {"build_id": build.id_, "kind": "check", "name": check_name},
+    )
+    work_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1", dedup_key
+    )
+    progressed = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_check(ctx: Any) -> None:
+        assert ctx.on_stage is not None
+        assert ctx.log is not None
+        ctx.on_stage("evaluating")
+        await ctx.log(b"evaluating output\n")
+        ctx.on_stage("building")
+        await ctx.log(b"building output\n")
+        progressed.set()
+        await release.wait()
+
+    async def wrapper(*args: Any) -> None:
+        await fake_check(args[0])
+
+    monkeypatch.setattr(service.orchestrator.effects, backend_method, wrapper)
+
+    @contextlib.asynccontextmanager
+    async def fake_worktree(
+        info: Any, build: Any, prefix: str, credentials: Any
+    ) -> AsyncIterator[tuple[Any, Path]]:
+        yield (
+            SimpleNamespace(
+                repo=info, commit_sha=build.commit_sha, branch=build.branch
+            ),
+            tmp_path,
+        )
+
+    monkeypatch.setattr(service.orchestrator, "rerun_worktree", fake_worktree)
+    task = asyncio.create_task(service.drain_work())
+    try:
+        with caplog.at_level(logging.INFO):
+            await asyncio.wait_for(progressed.wait(), 5)
+            before = [
+                record
+                for record in caplog.records
+                if record.name == "nixbot.check_flow"
+            ]
+            assert [
+                vars(record)["stage"]
+                for record in before
+                if record.getMessage() == "effect check stage"
+            ] == ["checkout", "checking", "evaluating", "building"]
+            progress = [
+                record
+                for record in before
+                if record.getMessage() == "effect check progress"
+            ]
+            assert progress
+            assert vars(progress[0])["output_lines"] >= 1
+            assert not any(
+                record.getMessage() == "effect check outcome" for record in before
+            )
+            assert not any(
+                record.name == "nixbot.service"
+                and record.getMessage() == "effect check lane work finished"
+                for record in caplog.records
+            )
+            for record in before:
+                assert log_extra(record, "work_id", "build_id", "check", "pattern") == (
+                    work_id,
+                    build.id_,
+                    check_name,
+                    ".",
+                )
+                assert "capacity" not in vars(record)
+                assert "active" not in vars(record)
+            release.set()
+            await asyncio.wait_for(task, 5)
+        flow_records = [
+            record
+            for record in caplog.records
+            if record.name == "nixbot.check_flow"
+            and getattr(record, "check", None) == check_name
+        ]
+        assert [record.getMessage() for record in flow_records[-2:]] == [
+            "effect check progress",
+            "effect check outcome",
+        ]
+        assert vars(flow_records[-2])["total_output_lines"] == 2
+        outcomes = [
+            record
+            for record in caplog.records
+            if record.name == "nixbot.check_flow"
+            and record.getMessage() == "effect check outcome"
+            and getattr(record, "check", None) == check_name
+        ]
+        assert len(outcomes) == 1
+        assert vars(outcomes[0])["outcome"] == "succeeded"
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM effect_runs WHERE build_id = $1 AND name = $2",
+                build.id_,
+                check_name,
+            )
+            == "succeeded"
+        )
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+
+
+async def test_check_runner_logs_failed_outcome(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    project, build = await insert_pending_check(service, "push.deploy")
+    queue = WorkQueue(service.pool)
+    dedup_key = f"build-{build.id_}-check-push.deploy"
+    await queue.enqueue(
+        "effect",
+        dedup_key,
+        {"build_id": build.id_, "kind": "check", "name": "push.deploy"},
+    )
+
+    async def fail(*_args: Any) -> None:
+        msg = "boom"
+        raise EffectError(msg)
+
+    monkeypatch.setattr(service.orchestrator.effects, "check_effect", fail)
+
+    @contextlib.asynccontextmanager
+    async def fake_worktree(
+        info: Any, build: Any, prefix: str, credentials: Any
+    ) -> AsyncIterator[tuple[Any, Path]]:
+        yield (
+            SimpleNamespace(
+                repo=info, commit_sha=build.commit_sha, branch=build.branch
+            ),
+            tmp_path,
+        )
+
+    monkeypatch.setattr(service.orchestrator, "rerun_worktree", fake_worktree)
+    try:
+        with caplog.at_level(logging.INFO):
+            await service.drain_work()
+        outcome = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.check_flow"
+            and record.getMessage() == "effect check outcome"
+        )
+        assert vars(outcome)["outcome"] == "failed"
+        row = await service.pool.fetchrow(
+            "SELECT status, error FROM effect_runs WHERE build_id = $1 AND name = $2",
+            build.id_,
+            "push.deploy",
+        )
+        assert row["status"] == "failed"
+        assert "boom" in row["error"]
+    finally:
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+
+
+async def test_check_runner_preserves_success_when_result_persistence_fails(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    project, build = await insert_pending_check(service, "push.deploy")
+    queue = WorkQueue(service.pool)
+    dedup_key = f"build-{build.id_}-check-push.deploy"
+    await queue.enqueue(
+        "effect",
+        dedup_key,
+        {"build_id": build.id_, "kind": "check", "name": "push.deploy"},
+    )
+    work_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1", dedup_key
+    )
+
+    async def succeed(*_args: Any) -> None:
+        return None
+
+    async def fail_finish(*_args: Any, **_kwargs: Any) -> None:
+        msg = "result persistence failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(service.orchestrator.effects, "check_effect", succeed)
+
+    @contextlib.asynccontextmanager
+    async def fake_worktree(
+        info: Any, build: Any, prefix: str, credentials: Any
+    ) -> AsyncIterator[tuple[Any, Path]]:
+        yield (
+            SimpleNamespace(
+                repo=info, commit_sha=build.commit_sha, branch=build.branch
+            ),
+            tmp_path,
+        )
+
+    monkeypatch.setattr(service.orchestrator, "rerun_worktree", fake_worktree)
+    monkeypatch.setattr(builds_q, "finish_effect", fail_finish)
+    try:
+        with caplog.at_level(logging.INFO):
+            await service.drain_work()
+        outcome = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.check_flow"
+            and record.getMessage() == "effect check outcome"
+        )
+        assert vars(outcome)["outcome"] == "succeeded"
+        persistence = [
+            record
+            for record in caplog.records
+            if record.name == "nixbot.effect_checks"
+            and record.getMessage() == "effect check outcome persistence failed"
+        ]
+        assert len(persistence) == 1
+        assert log_extra(
+            persistence[0],
+            "work_id",
+            "build_id",
+            "check",
+            "pattern",
+            "outcome",
+            "error",
+        ) == (
+            work_id,
+            build.id_,
+            "push.deploy",
+            "deploy",
+            "succeeded",
+            "result persistence failed",
+        )
+        finished = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.service"
+            and record.getMessage() == "effect check lane work finished"
+        )
+        assert vars(finished)["outcome"] == "failed"
+    finally:
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+
+
+async def test_cancel_during_check_logs_cancelled_outcome(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    project, build = await insert_pending_check(service, "push.deploy")
+    queue = WorkQueue(service.pool)
+    dedup_key = f"build-{build.id_}-check-push.deploy"
+    await queue.enqueue(
+        "effect",
+        dedup_key,
+        {"build_id": build.id_, "kind": "check", "name": "push.deploy"},
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def block(ctx: Any) -> None:
+        assert ctx.log is not None
+        await ctx.log(b"working\n")
+        entered.set()
+        await release.wait()
+
+    async def wrapper(*args: Any) -> None:
+        await block(args[0])
+
+    monkeypatch.setattr(service.orchestrator.effects, "check_effect", wrapper)
+
+    @contextlib.asynccontextmanager
+    async def fake_worktree(
+        info: Any, build: Any, prefix: str, credentials: Any
+    ) -> AsyncIterator[tuple[Any, Path]]:
+        yield (
+            SimpleNamespace(
+                repo=info, commit_sha=build.commit_sha, branch=build.branch
+            ),
+            tmp_path,
+        )
+
+    monkeypatch.setattr(service.orchestrator, "rerun_worktree", fake_worktree)
+    task = asyncio.create_task(service.drain_work())
+    try:
+        with caplog.at_level(logging.INFO):
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        outcome = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.check_flow"
+            and record.getMessage() == "effect check outcome"
+        )
+        assert vars(outcome)["outcome"] == "cancelled"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+
+
+async def test_cancel_during_result_persistence_preserves_check_outcome(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    project, build = await insert_pending_check(service, "push.deploy")
+    queue = WorkQueue(service.pool)
+    dedup_key = f"build-{build.id_}-check-push.deploy"
+    await queue.enqueue(
+        "effect",
+        dedup_key,
+        {"build_id": build.id_, "kind": "check", "name": "push.deploy"},
+    )
+
+    async def succeed(*_args: Any) -> None:
+        return None
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_finish(*_args: Any, **_kwargs: Any) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(service.orchestrator.effects, "check_effect", succeed)
+
+    @contextlib.asynccontextmanager
+    async def fake_worktree(
+        info: Any, build: Any, prefix: str, credentials: Any
+    ) -> AsyncIterator[tuple[Any, Path]]:
+        yield (
+            SimpleNamespace(
+                repo=info, commit_sha=build.commit_sha, branch=build.branch
+            ),
+            tmp_path,
+        )
+
+    monkeypatch.setattr(service.orchestrator, "rerun_worktree", fake_worktree)
+    monkeypatch.setattr(builds_q, "finish_effect", blocking_finish)
+    task = asyncio.create_task(service.drain_work())
+    try:
+        with caplog.at_level(logging.INFO):
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        outcome = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.check_flow"
+            and record.getMessage() == "effect check outcome"
+        )
+        assert vars(outcome)["outcome"] == "succeeded"
+        persistence = [
+            record
+            for record in caplog.records
+            if record.name == "nixbot.effect_checks"
+            and record.getMessage() == "effect check outcome persistence failed"
+        ]
+        assert len(persistence) == 1
+        assert vars(persistence[0])["outcome"] == "succeeded"
+        assert vars(persistence[0])["error"] == "CancelledError"
+        finished = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.service"
+            and record.getMessage() == "effect check lane work finished"
+        )
+        assert vars(finished)["outcome"] == "cancelled"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+
+
+async def test_check_runner_logs_skipped_outcome_without_claim(
+    service: CIService, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="nixbot.check_flow"):
+        await effect_checks.run_check_item(
+            service.orchestrator,
+            cast("RepoInfo", SimpleNamespace()),
+            cast("Any", SimpleNamespace(id_=987654)),
+            "push.deploy",
+            None,
+        )
+    outcome = next(
+        record
+        for record in caplog.records
+        if record.name == "nixbot.check_flow"
+        and record.getMessage() == "effect check outcome"
+    )
+    assert log_extra(
+        outcome, "work_id", "build_id", "check", "pattern", "outcome", "reason"
+    ) == (None, 987654, "push.deploy", None, "skipped", "claim_unavailable")
+
+
+async def test_lane_stall_metrics_follow_running_workers(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nixbot.web import metrics  # noqa: PLC0415
+
+    clock = [100.0, 1700000000.0]
+    monkeypatch.setattr(
+        service_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[1]),
+    )
+    monkeypatch.setattr(metrics, "CACHE_TTL", 0)
+    service, app = await make_service(
+        gated_effect_lanes=[
+            {"pattern": "^push", "concurrency": 2},
+            {"pattern": "^push[.]one", "concurrency": 1},
+        ]
+    )
+    queue = WorkQueue(service.pool)
+    entered = {name: asyncio.Event() for name in ("one", "two")}
+    release = {name: asyncio.Event() for name in entered}
+
+    async def run(item: WorkItem) -> None:
+        entered[item.dedup_key].set()
+        await release[item.dedup_key].wait()
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    tasks = []
+    try:
+        for name, started_at in [("one", 100.0), ("two", 125.0)]:
+            clock[0] = started_at
+            await queue.enqueue(
+                "effect", name, {"kind": "check", "name": f"push.{name}"}
+            )
+            admitted = await service._claim_admitted(queue)  # noqa: SLF001
+            assert isinstance(admitted, tuple)
+            item, lane = admitted
+            assert lane is not None
+            tasks.append(service._spawn(service._run_gated_work(lane, queue, item)))  # noqa: SLF001
+            await asyncio.wait_for(entered[name].wait(), 2)
+        clock[0] = 160.0
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            full = metric_samples((await client.get("/metrics")).text)
+            assert_lane_values(
+                full,
+                "^push",
+                {
+                    "active": 2,
+                    "oldest_active_age_seconds": 60,
+                    "saturated": 1,
+                    "available_slots": 0,
+                    "last_completed_timestamp_seconds": 0,
+                },
+            )
+            assert_lane_values(
+                full,
+                "^push[.]one",
+                {
+                    "active": 0,
+                    "oldest_active_age_seconds": 0,
+                    "saturated": 0,
+                    "available_slots": 1,
+                },
+            )
+            assert full["nixbot_effect_check_configured_lanes"] == 2
+            release["one"].set()
+            await tasks[0]
+            clock[:] = [190.0, 1700000030.0]
+            partial = metric_samples((await client.get("/metrics")).text)
+            assert_lane_values(
+                partial,
+                "^push",
+                {
+                    "active": 1,
+                    "oldest_active_age_seconds": 65,
+                    "saturated": 0,
+                    "available_slots": 1,
+                    "last_completed_timestamp_seconds": 1700000000,
+                },
+            )
+            tasks[1].cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await tasks[1]
+            empty = metric_samples((await client.get("/metrics")).text)
+            assert_lane_values(
+                empty,
+                "^push",
+                {
+                    "active": 0,
+                    "oldest_active_age_seconds": 0,
+                    "saturated": 0,
+                    "available_slots": 2,
+                    "last_completed_timestamp_seconds": 1700000000,
+                },
+            )
+    finally:
+        for event in release.values():
+            event.set()
+        await service.aclose()
+
+
+async def test_lane_ready_backlog_excludes_current_queue_holds(
+    make_service: ServiceFactory,
+) -> None:
+    service, app = await make_service(gated_effect_lanes=["^push", "^push[.]deploy"])
+    await service.pool.executemany(
+        "INSERT INTO work_queue (kind, dedup_key, payload, created_at, not_before) "
+        "VALUES ('effect', $1, jsonb_build_object('kind', 'check', 'name', $2::text), "
+        "now() - make_interval(secs => $3::double precision), "
+        "CASE WHEN $4::double precision IS NOT NULL THEN now() + make_interval(secs => $4::double precision) END)",
+        [
+            ("ready", "push.deploy-ready", 300, -10),
+            ("ready-2", "push.deploy-ready", 5, None),
+            ("future", "push.deploy-future", 900, 300),
+            ("held", "push.deploy-held", 600, None),
+            ("fifo", "push.deploy-first", 700, 300),
+            ("fifo", "push.deploy-second", 650, None),
+            ("unmatched", "private-free", 100, None),
+        ],
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "held", {"kind": "push", "name": "deploy"})
+    await service.pool.execute(
+        "UPDATE work_queue SET status = 'running' WHERE payload->>'kind' = 'push'"
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            text = (await client.get("/metrics")).text
+        samples = metric_samples(text)
+        assert_lane_values(samples, "^push", {"pending": 6, "ready_pending": 2})
+        assert lane_value(
+            samples, "oldest_pending_age_seconds", "^push"
+        ) == pytest.approx(900, abs=2)
+        assert lane_value(
+            samples, "oldest_ready_pending_age_seconds", "^push"
+        ) == pytest.approx(10, abs=2)
+        assert_lane_values(
+            samples,
+            "^push[.]deploy",
+            {
+                "ready_pending": 0,
+                "oldest_ready_pending_age_seconds": 0,
+            },
+        )
+        assert samples["nixbot_effect_check_unmatched_pending"] == 1
+        assert "private-free" not in text
+        assert (
+            await service.pool.fetchval(
+                "SELECT count(*) FROM work_queue WHERE status = 'pending'"
+            )
+            == 7
+        )
+    finally:
+        await service.aclose()
+
+
+async def test_metrics_expose_effect_check_lane_backlog(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    special = '^quote\\."\n'
+    service, app = await make_service(
+        gated_effect_lanes=[
+            {"pattern": "^push[.]", "concurrency": 2},
+            {"pattern": "^push[.]deploy", "concurrency": 1},
+            {"pattern": "^bar", "concurrency": 1},
+            {"pattern": special, "concurrency": 3},
+            {"pattern": "^push[.]", "concurrency": 7},
+        ]
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "running", {"kind": "check", "name": "push.running"})
+    admitted = await service._claim_admitted(queue)  # noqa: SLF001
+    assert isinstance(admitted, tuple)
+    item, lane = admitted
+    assert lane is not None
+    for key, name, age, delay in [
+        ("running", "push.running", 300, 0),
+        ("a", "push.deploy-a", 180, 0),
+        ("b", "push.deploy-b", 120, 300),
+        ("c", "push.deploy-a", 60, 0),
+        ("bar", "bar.first", 90, 0),
+        ("unmatched", "private-check", 240, 0),
+        ("unmatched-2", "other-private-check", 30, 0),
+    ]:
+        if key != "running":
+            await queue.enqueue(
+                "effect", key, {"kind": "check", "name": name}, delay=delay
+            )
+        await service.pool.execute(
+            "UPDATE work_queue SET created_at = now() - make_interval(secs => $1) WHERE dedup_key = $2",
+            age,
+            key,
+        )
+    # The c check shares a running key and b is not due. Both must count.
+    # Older non-check work must not affect check counts, ages or lane assignment.
+    await queue.enqueue("effect", "c", {"kind": "push", "name": "push.deploy-a"})
+    await queue.enqueue(
+        "report", "not-effect", {"kind": "check", "name": "push.deploy-a"}
+    )
+    await service.pool.execute(
+        "UPDATE work_queue SET status = 'running', created_at = now() - interval '1 hour' "
+        "WHERE dedup_key IN ('c', 'not-effect') AND (kind <> 'effect' OR payload->>'kind' <> 'check')"
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/metrics")
+            assert response.status_code == 200
+            samples = metric_samples(response.text)
+
+            assert (
+                lane_value(samples, "capacity", "^push[.]"),
+                lane_value(samples, "active", "^push[.]"),
+                samples["nixbot_effect_check_configured_lanes"],
+                lane_value(samples, "oldest_active_age_seconds", "^push[.]"),
+                lane_value(samples, "last_completed_timestamp_seconds", "^push[.]"),
+            ) == (2, 1, 5, 0, 0)
+            assert lane_value(samples, "pending", "^push[.]") == 3
+            assert lane_value(
+                samples, "oldest_pending_age_seconds", "^push[.]"
+            ) == pytest.approx(180, abs=2)
+            assert lane_value(samples, "pending", "^push[.]deploy") == 0
+            assert (
+                lane_value(samples, "oldest_pending_age_seconds", "^push[.]deploy") == 0
+            )
+            assert lane_value(samples, "pending", "^bar") == 1
+            assert lane_value(
+                samples, "oldest_pending_age_seconds", "^bar"
+            ) == pytest.approx(90, abs=2)
+            assert lane_value(samples, "capacity", special) == 3
+            assert lane_value(samples, "active", special) == 0
+            assert samples["nixbot_effect_check_unmatched_pending"] == 2
+            assert samples[
+                "nixbot_effect_check_unmatched_oldest_pending_age_seconds"
+            ] == pytest.approx(240, abs=2)
+            assert samples['nixbot_effect_check_work_queue{status="pending"}'] == 6
+            assert samples['nixbot_effect_check_work_queue{status="running"}'] == 1
+            assert samples[
+                'nixbot_effect_check_work_queue_oldest_age_seconds{status="running"}'
+            ] == pytest.approx(300, abs=2)
+            assert "private-check" not in response.text
+            assert "# TYPE nixbot_effect_check_lane_pending gauge" in response.text
+
+            await queue.finish(item.id)
+            lane.release()
+            await queue.enqueue("effect", "new", {"kind": "check", "name": "free"})
+            assert (await client.get("/metrics")).text == response.text
+            # Expiry must refresh both service counters and database backlog.
+            from nixbot.web import metrics  # noqa: PLC0415
+
+            monkeypatch.setattr(metrics, "CACHE_TTL", 0)
+            fresh = metric_samples((await client.get("/metrics")).text)
+            assert fresh['nixbot_effect_check_lane_active{pattern="^push[.]"}'] == 0
+            assert fresh["nixbot_effect_check_unmatched_pending"] == 3
+            assert (
+                fresh['nixbot_effect_check_work_queue{status="running"}'],
+                fresh[
+                    'nixbot_effect_check_work_queue_oldest_age_seconds{status="running"}'
+                ],
+            ) == (0, 0)
+    finally:
+        if lane.active:
+            lane.release()
+        await service.aclose()
+
+
+async def test_metrics_distinguish_check_effect_records_from_runs(
+    make_service: ServiceFactory,
+) -> None:
+    service, app = await make_service()
+    project = await insert_project(
+        service.pool, "private-metrics-project", private=True
+    )
+    build = await insert_build(service.pool, project)
+    for kind, status, age in [
+        ("check", "pending", 180),
+        ("check", "running", 120),
+        ("check", "succeeded", 1000),
+        ("push", "running", 900),
+    ]:
+        await service.pool.execute(
+            "INSERT INTO effect_runs (project_id, build_id, kind, name, status, started_at) "
+            "VALUES ($1, $2, $3, $4, $5, now() - make_interval(secs => $6))",
+            project,
+            build,
+            kind,
+            f"private-{kind}-{status}",
+            status,
+            age,
+        )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/metrics")
+        samples = metric_samples(response.text)
+        assert samples['nixbot_effect_checks{status="pending"}'] == 1
+        assert samples['nixbot_effect_checks{status="running"}'] == 1
+        assert samples['nixbot_effect_checks{status="succeeded"}'] == 1
+        assert samples[
+            "nixbot_effect_checks_oldest_running_age_seconds"
+        ] == pytest.approx(180, abs=2)
+        assert samples[
+            "nixbot_effect_checks_oldest_active_age_seconds"
+        ] == pytest.approx(120, abs=2)
+        assert samples[
+            "nixbot_effect_checks_oldest_pending_age_seconds"
+        ] == pytest.approx(180, abs=2)
+        # Existing series keep their mixed semantics and label sets.
+        assert samples['nixbot_effects{owner="build",status="running"}'] == 2
+        assert samples[
+            'nixbot_effects_oldest_running_age_seconds{owner="build"}'
+        ] == pytest.approx(900, abs=2)
+        assert "private-metrics-project" not in response.text
+        assert "private-check" not in response.text
+    finally:
+        await service.pool.execute("DELETE FROM projects WHERE id = $1", project)
+        await service.aclose()
+
+
+async def test_metrics_with_no_lanes_report_unmatched_checks(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nixbot.web import metrics  # noqa: PLC0415
+
+    monkeypatch.setattr(metrics, "CACHE_TTL", 0)
+
+    def no_ready_query(_pool: object) -> None:
+        pytest.fail("disabled lanes do not need the lane-readiness query")
+
+    monkeypatch.setattr(metrics.gen, "metrics_effect_check_ready_work", no_ready_query)
+    service, app = await make_service()
+    queue = WorkQueue(service.pool)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            empty = metric_samples((await client.get("/metrics")).text)
+            assert empty["nixbot_effect_check_unmatched_pending"] == 0
+            assert (
+                empty["nixbot_effect_check_unmatched_oldest_pending_age_seconds"] == 0
+            )
+            assert empty['nixbot_effect_check_work_queue{status="pending"}'] == 0
+            assert empty["nixbot_effect_checks_oldest_running_age_seconds"] == 0
+            assert empty["nixbot_effect_check_configured_lanes"] == 0
+            assert (
+                empty["nixbot_effect_checks_oldest_active_age_seconds"],
+                empty["nixbot_effect_checks_oldest_pending_age_seconds"],
+            ) == (0, 0)
+            assert not any("{pattern=" in key for key in empty)
+            await queue.enqueue(
+                "effect", "check", {"kind": "check", "name": "private"}, delay=300
+            )
+            await service.pool.execute(
+                "UPDATE work_queue SET created_at = now() - interval '2 minutes'"
+            )
+            samples = metric_samples((await client.get("/metrics")).text)
+            assert samples["nixbot_effect_check_unmatched_pending"] == 1
+            assert samples[
+                "nixbot_effect_check_unmatched_oldest_pending_age_seconds"
+            ] == pytest.approx(120, abs=2)
+            assert samples['nixbot_effect_check_work_queue{status="pending"}'] == 1
+    finally:
+        await service.aclose()
+
+
+async def test_lane_counter_releases_when_candidate_cannot_be_claimed(
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue(
+        "effect", "same", {"kind": "check", "name": "deploy-first"}, delay=300
+    )
+    await queue.enqueue("effect", "same", {"kind": "check", "name": "deploy-second"})
+    try:
+        # The due hint cannot overtake the older not-yet-due item sharing its key.
+        assert await service._claim_admitted(queue) is None  # noqa: SLF001
+        assert service.effect_check_lanes.lanes[0].active == 0
+    finally:
+        await service.aclose()
+
+
+async def test_empty_lanes_use_legacy_claim_without_candidates(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=[])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("rerun", "legacy")
+
+    async def no_candidates(*, after_created_at: Any = None, after_id: int = 0) -> None:
+        pytest.fail("empty lanes must not read admission candidates")
+
+    monkeypatch.setattr(queue, "pending_candidates", no_candidates)
+    try:
+        admitted = await service._claim_admitted(queue)  # noqa: SLF001
+        assert isinstance(admitted, tuple)
+        item, lane = admitted
+        assert item.dedup_key == "legacy"
+        assert lane is None
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.parametrize("width", [1, 2])
+async def test_gated_backlog_stays_pending_and_unmatched_runs(
+    make_service: ServiceFactory, width: int
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[
+            {"pattern": r"^push[.]", "concurrency": width},
+            {"pattern": r"^push[.]deploy-", "concurrency": width + 1},
+        ]
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    free_done = asyncio.Event()
+    active = 0
+    peak = 0
+    started: list[str] = []
+
+    async def run(item: WorkItem) -> None:
+        nonlocal active, peak
+        name = item.payload["name"]
+        started.append(name)
+        if name == "free":
+            free_done.set()
+            return
+        active += 1
+        peak = max(peak, active)
+        if active == width:
+            entered.set()
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        for n in range(width + 4):
+            await service.enqueue_work(
+                "effect",
+                f"deploy-{n}",
+                {"kind": "check", "name": f"push.deploy-{n}"},
+            )
+        await service.enqueue_work("effect", "free", {"kind": "check", "name": "free"})
+        await asyncio.wait_for(asyncio.gather(entered.wait(), free_done.wait()), 5)
+        rows = await service.pool.fetch(
+            "SELECT status, attempts FROM work_queue "
+            "WHERE dedup_key LIKE 'deploy-%' ORDER BY id"
+        )
+        assert [r["status"] for r in rows] == ["running"] * width + ["pending"] * 4
+        assert all(r["attempts"] == 0 for r in rows)
+        assert peak == width
+        assert service.effect_check_lanes.lanes[0].active == width
+        assert "free" in started
+        release.set()
+        for _ in range(100):
+            if (
+                await service.pool.fetchval(
+                    "SELECT count(*) FROM work_queue WHERE status = 'done'"
+                )
+                == width + 5
+            ):
+                break
+            await asyncio.sleep(0.02)
+        assert (
+            await service.pool.fetchval(
+                "SELECT count(*) FROM work_queue WHERE status = 'done'"
+            )
+            == width + 5
+        )
+        assert peak == width  # Overlapping deploy rule never wins over ^push[.]
+    finally:
+        release.set()
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        await service.aclose()
+
+
+async def test_failed_check_releases_lane_for_next_check(
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    for key in ("first", "second"):
+        await queue.enqueue("effect", key, {"kind": "check", "name": "deploy"})
+    started: list[str] = []
+
+    async def run(item: WorkItem) -> None:
+        started.append(item.dedup_key)
+        if item.dedup_key == "first":
+            msg = "check failed"
+            raise RuntimeError(msg)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        for _ in range(2):
+            admitted = await service._claim_admitted(queue)  # noqa: SLF001
+            assert isinstance(admitted, tuple)
+            item, lane = admitted
+            assert lane is not None
+            assert lane.active == 1
+            await service._run_gated_work(lane, queue, item)  # noqa: SLF001
+            assert not lane.slots.locked()
+            assert lane.active == 0
+            assert lane.oldest_active_age_seconds == 0
+            assert lane.last_completed_timestamp > 0
+        assert started == ["first", "second"]
+        rows = await service.pool.fetch(
+            "SELECT status, error FROM work_queue ORDER BY id"
+        )
+        assert [(r["status"], r["error"]) for r in rows] == [
+            ("failed", "check failed"),
+            ("done", None),
+        ]
+    finally:
+        await service.aclose()
+
+
+async def test_escaping_finish_failure_releases_lane_without_completion(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [10.0, 1000.0]
+    monkeypatch.setattr(
+        service_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[1]),
+    )
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "deploy", {"kind": "check", "name": "deploy"})
+    admitted = await service._claim_admitted(queue)  # noqa: SLF001
+    assert isinstance(admitted, tuple)
+    item, lane = admitted
+    assert lane is not None
+
+    async def run(item: WorkItem) -> None:
+        clock[:] = [20.0, 2000.0]
+
+    async def finish(item_id: int, *, error: str | None = None) -> None:
+        msg = "finish failed"
+        raise RuntimeError(msg)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    monkeypatch.setattr(queue, "finish", finish)
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger="nixbot.service"),
+            pytest.raises(RuntimeError, match="finish failed"),
+        ):
+            await service._run_gated_work(lane, queue, item)  # noqa: SLF001
+        assert lane.active == 0
+        assert not lane.slots.locked()
+        assert lane.oldest_active_age_seconds == 0
+        assert lane.last_completed_timestamp == 0
+        failed = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.service"
+            and record.getMessage() == "effect check lane work failed"
+        )
+        assert log_extra(failed, "work_id", "build_id", "check", "pattern") == (
+            item.id,
+            None,
+            "deploy",
+            "deploy",
+        )
+        finished = next(
+            record
+            for record in caplog.records
+            if record.name == "nixbot.service"
+            and record.getMessage() == "effect check lane work finished"
+        )
+        assert vars(finished)["outcome"] == "errored"
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE id = $1", item.id
+            )
+            == "running"
+        )
+    finally:
+        await service.aclose()
+
+
+async def test_disjoint_configured_lanes_run_at_independent_widths(  # noqa: PLR0915
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[
+            {"pattern": r"^foo[.]", "concurrency": 1},
+            {"pattern": r"^bar[.]", "concurrency": 2},
+        ]
+    )
+    queue = WorkQueue(service.pool)
+    foo_lane, bar_lane = service.effect_check_lanes.lanes
+    names = [f"foo.{n}" for n in range(4)] + [f"bar.{n}" for n in range(5)]
+    for name in names:
+        await queue.enqueue("effect", name, {"kind": "check", "name": name})
+    active = {"foo": 0, "bar": 0}
+    peaks = {"foo": 0, "bar": 0}
+    started: dict[str, list[str]] = {"foo": [], "bar": []}
+    at_capacity = asyncio.Event()
+    release_bar_slot = asyncio.Event()
+    bar_refilled = asyncio.Event()
+    release_rest = asyncio.Event()
+
+    async def run(item: WorkItem) -> None:
+        name = item.payload["name"]
+        family = name.split(".", 1)[0]
+        active[family] += 1
+        peaks[family] = max(peaks[family], active[family])
+        started[family].append(name)
+        if active["foo"] == 1 and active["bar"] == 2:
+            at_capacity.set()
+        if name == "bar.2":
+            bar_refilled.set()
+        try:
+            if name == "bar.0":
+                await release_bar_slot.wait()
+            else:
+                await release_rest.wait()
+        finally:
+            active[family] -= 1
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        await asyncio.wait_for(at_capacity.wait(), 5)
+        assert peaks == {"foo": 1, "bar": 2}
+        assert started == {"foo": ["foo.0"], "bar": ["bar.0", "bar.1"]}
+        assert (foo_lane.active, bar_lane.active) == (1, 2)
+        assert (
+            await service.pool.fetchval(
+                "SELECT count(*) FROM work_queue WHERE status = 'pending'"
+            )
+            == 6
+        )
+        release_bar_slot.set()
+        await asyncio.wait_for(bar_refilled.wait(), 5)
+        assert peaks == {"foo": 1, "bar": 2}
+        assert started == {"foo": ["foo.0"], "bar": ["bar.0", "bar.1", "bar.2"]}
+        assert (foo_lane.active, bar_lane.active) == (1, 2)
+        release_rest.set()
+        for _ in range(100):
+            if (
+                await service.pool.fetchval(
+                    "SELECT count(*) FROM work_queue WHERE status = 'done'"
+                )
+                == 9
+            ):
+                break
+            await asyncio.sleep(0.02)
+        assert (
+            await service.pool.fetchval(
+                "SELECT count(*) FROM work_queue WHERE status = 'done'"
+            )
+            == 9
+        )
+        assert peaks == {"foo": 1, "bar": 2}
+    finally:
+        release_bar_slot.set()
+        release_rest.set()
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        await service.aclose()
+
+
+async def test_shutdown_leaves_unadmitted_check_pending(
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run(item: WorkItem) -> None:
+        started.set()
+        await release.wait()
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    await service.enqueue_work("effect", "first", {"kind": "check", "name": "deploy"})
+    await service.enqueue_work("effect", "second", {"kind": "check", "name": "deploy"})
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'second'"
+            )
+            == "pending"
+        )
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        await service.aclose()
+        row = await service.pool.fetchrow(
+            "SELECT status, attempts FROM work_queue WHERE dedup_key = 'second'"
+        )
+        assert (row["status"], row["attempts"]) == ("pending", 0)
+    finally:
+        release.set()
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+
+async def test_cancel_before_gated_worker_starts_requeues_claim(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "first", {"kind": "check", "name": "deploy"})
+    admitted = await service._claim_admitted(queue)  # noqa: SLF001
+    assert isinstance(admitted, tuple)
+    item, lane = admitted
+    assert lane is not None
+    service._waiting_claims[item.id] = (queue, lane, item)  # noqa: SLF001
+    task = service._spawn(service._run_gated_work(lane, queue, item))  # noqa: SLF001
+    task.cancel()  # Before the coroutine's first instruction.
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.aclose()
+    released = next(
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work released unstarted"
+    )
+    assert log_extra(released, "work_id", "build_id", "check", "pattern") == (
+        item.id,
+        None,
+        "deploy",
+        "deploy",
+    )
+    row = await service.pool.fetchrow(
+        "SELECT status, attempts FROM work_queue WHERE id = $1", item.id
+    )
+    assert (row["status"], row["attempts"]) == ("pending", 0)
+    assert not lane.slots.locked()
+    assert lane.active == 0
+    assert lane.oldest_active_age_seconds == 0
+    assert lane.last_completed_timestamp == 0
+
+
+async def test_aclose_logs_superseded_unstarted_settlement(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "first", {"kind": "check", "name": "deploy"})
+    admitted = await service._claim_admitted(queue)  # noqa: SLF001
+    assert isinstance(admitted, tuple)
+    item, lane = admitted
+    assert lane is not None
+    service._waiting_claims[item.id] = (queue, lane, item)  # noqa: SLF001
+    assert await queue.enqueue("effect", "first", {"kind": "check", "name": "deploy"})
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.aclose()
+    settled = next(
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work settled unstarted"
+    )
+    assert log_extra(settled, "work_id", "check", "pattern", "settlement") == (
+        item.id,
+        "deploy",
+        "deploy",
+        "superseded",
+    )
+    row = await service.pool.fetchrow(
+        "SELECT status, error FROM work_queue WHERE id = $1", item.id
+    )
+    assert row["status"] == "failed"
+    assert "superseded" in row["error"]
+    assert not lane.slots.locked()
+    assert lane.active == 0
+
+
+async def test_aclose_logs_unchanged_unstarted_settlement(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "first", {"kind": "check", "name": "deploy"})
+    admitted = await service._claim_admitted(queue)  # noqa: SLF001
+    assert isinstance(admitted, tuple)
+    item, lane = admitted
+    assert lane is not None
+    service._waiting_claims[item.id] = (queue, lane, item)  # noqa: SLF001
+    await queue.finish(item.id, error="settled elsewhere")
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        await service.aclose()
+    unchanged = next(
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work release unchanged"
+    )
+    assert log_extra(unchanged, "work_id", "check", "pattern", "settlement") == (
+        item.id,
+        "deploy",
+        "deploy",
+        "unchanged",
+    )
+    assert not any(
+        record.getMessage() == "effect check lane work released unstarted"
+        for record in caplog.records
+    )
+    row = await service.pool.fetchrow(
+        "SELECT status, error FROM work_queue WHERE id = $1", item.id
+    )
+    assert (row["status"], row["error"]) == ("failed", "settled elsewhere")
+    assert not lane.slots.locked()
+    assert lane.active == 0
+
+
+async def test_saturated_lane_logs_waiting_once(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue(
+        "effect", "first", {"build_id": 1, "kind": "check", "name": "deploy.one"}
+    )
+    await queue.enqueue(
+        "effect", "second", {"build_id": 2, "kind": "check", "name": "deploy.two"}
+    )
+    second_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1", "second"
+    )
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        first = await service._claim_admitted(queue)  # noqa: SLF001
+        assert isinstance(first, tuple)
+        first_item, lane = first
+        assert lane is not None
+        try:
+            assert await service._claim_admitted(queue) is None  # noqa: SLF001
+            assert await service._claim_admitted(queue) is None  # noqa: SLF001
+        finally:
+            await queue.finish(first_item.id, error="cleanup")
+            lane.release()
+    waiting = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work waiting"
+    ]
+    assert len(waiting) == 1
+    assert log_extra(
+        waiting[0], "work_id", "build_id", "check", "pattern", "reason"
+    ) == (second_id, 2, "deploy.two", "deploy", "lane_saturated")
+
+
+async def test_claim_contention_waiting_reason_is_distinct(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    queue = WorkQueue(service.pool)
+    await queue.enqueue(
+        "effect", "race", {"build_id": 4, "kind": "check", "name": "deploy"}
+    )
+    work_id = await service.pool.fetchval(
+        "SELECT id FROM work_queue WHERE dedup_key = $1", "race"
+    )
+
+    async def lost_claim(self: WorkQueue, *, candidate_id: int = 0) -> None:
+        return None
+
+    monkeypatch.setattr(WorkQueue, "claim_next", lost_claim)
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        assert await service._claim_admitted(queue) is None  # noqa: SLF001
+    assert not service.effect_check_lanes.lanes[0].slots.locked()
+    waiting = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work waiting"
+    ]
+    assert len(waiting) == 1
+    assert log_extra(waiting[0], "work_id", "check", "reason") == (
+        work_id,
+        "deploy",
+        "claim_contended",
+    )
+
+
+async def test_waiting_dedupe_tracks_latest_reason_and_is_bounded(
+    make_service: ServiceFactory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    monkeypatch.setattr(service_module, "MAX_REPORTED_WAITING", 2)
+    lane = service._gated_lanes.lanes[0]  # noqa: SLF001
+    payload = {"build_id": 5, "kind": "check", "name": "deploy"}
+    encoded = json.dumps(payload)
+
+    def candidate(work_id: int) -> Any:
+        return SimpleNamespace(id_=work_id, kind="effect", payload=encoded)
+
+    with caplog.at_level(logging.INFO, logger="nixbot.service"):
+        service._log_check_waiting(  # noqa: SLF001
+            candidate(1), payload, lane, "lane_saturated"
+        )
+        service._log_check_waiting(  # noqa: SLF001
+            candidate(1), payload, lane, "lane_saturated"
+        )
+        service._log_check_waiting(  # noqa: SLF001
+            candidate(1), payload, lane, "claim_contended"
+        )
+        service._log_check_waiting(  # noqa: SLF001
+            candidate(2), payload, lane, "lane_saturated"
+        )
+        service._log_check_waiting(  # noqa: SLF001
+            candidate(3), payload, lane, "lane_saturated"
+        )
+    waiting = [
+        record
+        for record in caplog.records
+        if record.name == "nixbot.service"
+        and record.getMessage() == "effect check lane work waiting"
+    ]
+    assert [log_extra(record, "work_id", "reason") for record in waiting] == [
+        (1, "lane_saturated"),
+        (1, "claim_contended"),
+        (2, "lane_saturated"),
+        (3, "lane_saturated"),
+    ]
+    assert set(service._reported_waiting) == {2, 3}  # noqa: SLF001
+
+
+async def test_cancelled_candidate_claim_releases_lane(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "deploy", {"kind": "check", "name": "deploy"})
+    entered = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def claim_next(*, candidate_id: int = 0) -> WorkItem | None:
+        assert candidate_id
+        entered.set()
+        await blocked.wait()
+        return None
+
+    monkeypatch.setattr(queue, "claim_next", claim_next)
+    lane = service.effect_check_lanes.lanes[0]
+    task = asyncio.create_task(service._claim_admitted(queue))  # noqa: SLF001
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert lane.active == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert lane.active == 0
+        assert not lane.slots.locked()
+        assert lane.oldest_active_age_seconds == 0
+        assert lane.last_completed_timestamp == 0
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'deploy'"
+            )
+            == "pending"
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await service.aclose()
+
+
+async def test_failed_candidate_claim_releases_lane(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await queue.enqueue("effect", "deploy", {"kind": "check", "name": "deploy"})
+
+    async def claim_next(*, candidate_id: int = 0) -> WorkItem | None:
+        assert candidate_id
+        msg = "claim failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(queue, "claim_next", claim_next)
+    try:
+        with pytest.raises(RuntimeError, match="claim failed"):
+            await service._claim_admitted(queue)  # noqa: SLF001
+        lane = service.effect_check_lanes.lanes[0]
+        assert lane.active == 0
+        assert not lane.slots.locked()
+        assert lane.oldest_active_age_seconds == 0
+        assert lane.last_completed_timestamp == 0
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'deploy'"
+            )
+            == "pending"
+        )
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.parametrize("backlog", [70, 300])
+async def test_work_loop_reaches_work_behind_multiple_blocked_pages(
+    make_service: ServiceFactory, backlog: int
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    for n in range(backlog):
+        await queue.enqueue(
+            "effect", f"blocked-{n}", {"kind": "check", "name": "deploy"}
+        )
+    await queue.enqueue("effect", "free", {"kind": "check", "name": "free"})
+    free_done = asyncio.Event()
+
+    async def run(item: WorkItem) -> None:
+        assert item.dedup_key == "free"
+        free_done.set()
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    lane = service._gated_lanes.lanes[0]  # noqa: SLF001
+    await lane.acquire()
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        # Cross page and per-pass budget boundaries without a 5-second wait.
+        await asyncio.wait_for(free_done.wait(), 2)
+        assert (
+            await service.pool.fetchval(
+                "SELECT count(*) FROM work_queue WHERE status = 'pending'"
+            )
+            == backlog
+        )
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        lane.release()
+        await service.aclose()
+
+
+async def test_work_loop_restarts_oldest_first_after_full_rotation(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    for n in range(301):
+        await queue.enqueue(
+            "effect", f"blocked-{n}", {"kind": "check", "name": "deploy"}
+        )
+    rotated = asyncio.Event()
+    idle = asyncio.Event()
+    second_started = asyncio.Event()
+    release_first = asyncio.Event()
+    release_rest = asyncio.Event()
+    names: list[str] = []
+    original_wait = service._work_event.wait  # noqa: SLF001
+    original_candidates = WorkQueue.pending_candidates
+
+    async def read_candidates(
+        self: WorkQueue,
+        *,
+        after_created_at: Any = None,
+        after_id: int = 0,
+    ) -> Any:
+        rows = await original_candidates(
+            self, after_created_at=after_created_at, after_id=after_id
+        )
+        if not rows:
+            rotated.set()
+        return rows
+
+    async def wait_for_work() -> None:
+        if rotated.is_set():
+            idle.set()
+        await original_wait()
+
+    async def run(item: WorkItem) -> None:
+        names.append(item.dedup_key)
+        if len(names) == 1:
+            await release_first.wait()
+        else:
+            second_started.set()
+            await release_rest.wait()
+
+    monkeypatch.setattr(WorkQueue, "pending_candidates", read_candidates)
+    monkeypatch.setattr(service._work_event, "wait", wait_for_work)  # noqa: SLF001
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        # The first handler holds the slot while a complete multi-pass rotation
+        # reaches the real idle wait. Its normal completion must restart at zero.
+        await asyncio.wait_for(idle.wait(), 2)
+        assert names == ["blocked-0"]
+        release_first.set()
+        await asyncio.wait_for(second_started.wait(), 2)
+        assert names == ["blocked-0", "blocked-1"]
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        release_first.set()
+        release_rest.set()
+        await service.aclose()
+
+
+async def test_slot_release_restarts_a_partial_rotation(
+    make_service: ServiceFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    for n in range(301):
+        await queue.enqueue(
+            "effect", f"blocked-{n}", {"kind": "check", "name": "deploy"}
+        )
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+    release_first = asyncio.Event()
+    first_finished = asyncio.Event()
+    second_started = asyncio.Event()
+    release_rest = asyncio.Event()
+    names: list[str] = []
+    original_candidates = WorkQueue.pending_candidates
+    original_worker = service._run_gated_work  # noqa: SLF001
+
+    calls = 0
+
+    async def read_candidates(
+        self: WorkQueue,
+        *,
+        after_created_at: Any = None,
+        after_id: int = 0,
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 9 and not paused.is_set():
+            paused.set()
+            await resume.wait()
+        return await original_candidates(
+            self, after_created_at=after_created_at, after_id=after_id
+        )
+
+    async def run(item: WorkItem) -> None:
+        names.append(item.dedup_key)
+        if len(names) == 1:
+            await release_first.wait()
+        else:
+            second_started.set()
+            await release_rest.wait()
+
+    async def worker(lane: Any, queue: WorkQueue, item: WorkItem) -> None:
+        await original_worker(lane, queue, item)
+        first_finished.set()
+
+    monkeypatch.setattr(WorkQueue, "pending_candidates", read_candidates)
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    service._run_gated_work = worker  # type: ignore[method-assign]  # noqa: SLF001
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        await asyncio.wait_for(paused.wait(), 2)
+        release_first.set()
+        await asyncio.wait_for(first_finished.wait(), 2)
+        resume.set()
+        await asyncio.wait_for(second_started.wait(), 2)
+        assert names == ["blocked-0", "blocked-1"]
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        resume.set()
+        release_first.set()
+        release_rest.set()
+        await service.aclose()
+
+
+async def test_drain_work_scans_past_bounded_pass_budget(
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    for n in range(300):
+        await queue.enqueue(
+            "effect", f"blocked-{n}", {"kind": "check", "name": "deploy"}
+        )
+    await queue.enqueue("effect", "free", {"kind": "check", "name": "free"})
+    lane = service.effect_check_lanes.lanes[0]
+    await lane.acquire()
+    seen: list[str] = []
+
+    async def run(item: WorkItem) -> None:
+        seen.append(item.dedup_key)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        await asyncio.wait_for(service.drain_work(), 5)
+        assert seen == ["free"]
+        assert (
+            await service.pool.fetchval(
+                "SELECT count(*) FROM work_queue WHERE status = 'pending'"
+            )
+            == 300
+        )
+    finally:
+        lane.release()
+        await service.aclose()
+
+
+async def test_admission_filters_held_prefix_without_claim_replay(
+    make_service: ServiceFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["^never$"])
+    await service.pool.execute(
+        """
+        INSERT INTO work_queue (kind, dedup_key, payload, created_at)
+        SELECT 'rerun', 'held', jsonb_build_object('n', n),
+               now() - interval '1 hour'
+        FROM generate_series(1, 200) AS n
+        """
+    )
+    await service.pool.execute(
+        """
+        INSERT INTO work_queue (kind, dedup_key, payload, status, claimed_at)
+        VALUES ('rerun', 'held', '{"n": 0}'::jsonb, 'running', now())
+        """
+    )
+    await service.pool.execute(
+        """
+        INSERT INTO work_queue (kind, dedup_key, payload)
+        SELECT 'report', 'free-' || n, jsonb_build_object('n', n)
+        FROM generate_series(1, 25) AS n
+        """
+    )
+    original_pending = WorkQueue.pending_candidates
+    original_claim = WorkQueue.claim_next
+    hint_calls = 0
+    claim_calls = 0
+
+    async def counted_pending(
+        self: WorkQueue,
+        *,
+        after_created_at: Any = None,
+        after_id: int = 0,
+    ) -> Any:
+        nonlocal hint_calls
+        hint_calls += 1
+        return await original_pending(
+            self, after_created_at=after_created_at, after_id=after_id
+        )
+
+    async def counted_claim(self: WorkQueue, *, candidate_id: int = 0) -> Any:
+        nonlocal claim_calls
+        claim_calls += 1
+        return await original_claim(self, candidate_id=candidate_id)
+
+    monkeypatch.setattr(WorkQueue, "pending_candidates", counted_pending)
+    monkeypatch.setattr(WorkQueue, "claim_next", counted_claim)
+    done: list[str] = []
+
+    async def run(item: WorkItem) -> None:
+        done.append(item.dedup_key)
+
+    service._dispatch_work = run  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        await asyncio.wait_for(service.drain_work(), 10)
+        assert done == [f"free-{n}" for n in range(1, 26)]
+        assert claim_calls == len(done)
+        assert hint_calls <= len(done) + 2
+    finally:
+        await service.aclose()
+
+
+async def test_saturated_candidate_traversal_is_keyset_linear(
+    make_service: ServiceFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 1}]
+    )
+    await service.pool.execute(
+        """
+        INSERT INTO work_queue (kind, dedup_key, payload, created_at)
+        SELECT 'effect', 'blocked-' || n,
+               jsonb_build_object('kind', 'check', 'name', 'deploy'),
+               now() - interval '1 hour' + make_interval(secs => n)
+        FROM generate_series(0, 299) AS n
+        """
+    )
+    lane = service.effect_check_lanes.lanes[0]
+    await lane.acquire()
+    original_pending = WorkQueue.pending_candidates
+    rows_seen = 0
+    queries = 0
+    cursors: list[tuple[Any, int]] = []
+
+    async def counted_pending(
+        self: WorkQueue,
+        *,
+        after_created_at: Any = None,
+        after_id: int = 0,
+    ) -> Any:
+        nonlocal queries, rows_seen
+        queries += 1
+        rows = await original_pending(
+            self, after_created_at=after_created_at, after_id=after_id
+        )
+        rows_seen += len(rows)
+        if rows:
+            cursors.append((rows[-1].created_at, rows[-1].id_))
+        return rows
+
+    monkeypatch.setattr(WorkQueue, "pending_candidates", counted_pending)
+    queue = WorkQueue(service.pool)
+    try:
+        while True:
+            admitted = await service._claim_admitted(queue)  # noqa: SLF001
+            assert not isinstance(admitted, tuple)
+            if admitted is None:
+                break
+        assert rows_seen == 300
+        assert queries == 11
+        assert cursors == sorted(cursors)
+        assert len(set(cursors)) == len(cursors)
+    finally:
+        lane.release()
+        await service.aclose()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[]",
+        "null",
+        '{"kind": "check", "name": null}',
+        '{"kind": "check", "name": 7}',
+        '{"kind": "check", "name": ["deploy"]}',
+        '{"kind": "check"}',
+    ],
+)
+async def test_invalid_candidate_payload_does_not_block_other_work(
+    make_service: ServiceFactory, caplog: pytest.LogCaptureFixture, payload: str
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    queue = WorkQueue(service.pool)
+    await service.pool.execute(
+        "INSERT INTO work_queue (kind, dedup_key, payload) VALUES ('effect', 'bad', $1::jsonb)",
+        payload,
+    )
+    await queue.enqueue("effect", "free", {"kind": "check", "name": "free"})
+    try:
+        admitted = await service._claim_admitted(queue)  # noqa: SLF001
+        assert isinstance(admitted, tuple)
+        item, lane = admitted
+        assert (item.dedup_key, lane) == ("free", None)
+        assert "invalid work candidate payload" in caplog.text
+        row = await service.pool.fetchrow(
+            "SELECT status, error FROM work_queue WHERE dedup_key = 'bad'"
+        )
+        assert row["status"] == "failed"
+        assert row["error"].startswith("invalid work candidate payload: ")
+        caplog.clear()
+        assert await service._claim_admitted(queue) is None  # noqa: SLF001
+        assert "invalid work candidate payload" not in caplog.text
+    finally:
+        await service.aclose()
+
+
+async def test_work_loop_tracks_unstarted_gated_claim(
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(gated_effect_lanes=["deploy"])
+    await service.enqueue_work("effect", "first", {"kind": "check", "name": "deploy"})
+    spawned = asyncio.Event()
+    original_spawn = service._spawn  # noqa: SLF001
+    seen: list[int] = []
+
+    def cancel_at_spawn(coro: Any) -> asyncio.Task:
+        task = original_spawn(coro)
+        seen.extend(service._waiting_claims)  # noqa: SLF001
+        task.cancel()  # Before the gated coroutine starts.
+        spawned.set()
+        return task
+
+    service._spawn = cancel_at_spawn  # type: ignore[method-assign]  # noqa: SLF001
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        await asyncio.wait_for(spawned.wait(), 5)
+        assert len(seen) == 1
+        assert seen[0] in service._waiting_claims  # noqa: SLF001
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        await service.aclose()
+    row = await service.pool.fetchrow(
+        "SELECT status, attempts FROM work_queue WHERE id = $1", seen[0]
+    )
+    assert (row["status"], row["attempts"]) == ("pending", 0)
+
+
+async def test_aclose_releases_later_claim_after_release_error(
+    make_service: ServiceFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[{"pattern": "deploy", "concurrency": 2}]
+    )
+    queue = WorkQueue(service.pool)
+    for name in ("first", "second"):
+        await queue.enqueue("effect", name, {"kind": "check", "name": "deploy"})
+        item = await queue.claim_next()
+        assert item is not None
+        lane = service._gated_lanes.lanes[0]  # noqa: SLF001
+        await lane.acquire()
+        service._waiting_claims[item.id] = (queue, lane, item)  # noqa: SLF001
+    original_release = queue.release_unstarted
+    failed = next(iter(service._waiting_claims))  # noqa: SLF001
+
+    async def release(item_id: int) -> None:
+        if item_id == failed:
+            raise RuntimeError(item_id)
+        await original_release(item_id)
+
+    monkeypatch.setattr(queue, "release_unstarted", release)
+    await service.aclose()
+    assert "unstarted work release failed" in caplog.text
+    assert not service._waiting_claims  # noqa: SLF001
+    assert all(lane.active == 0 for lane in service.effect_check_lanes.lanes)
+    rows = await service.pool.fetch(
+        "SELECT status FROM work_queue WHERE dedup_key IN ('first', 'second') ORDER BY id"
+    )
+    assert [row["status"] for row in rows] == ["running", "pending"]
+
+
+async def test_effect_check_lane_first_match_and_only_checks(
+    make_service: ServiceFactory,
+) -> None:
+    service, _ = await make_service(
+        gated_effect_lanes=[
+            {"pattern": r"^push[.]", "concurrency": 1},
+            {"pattern": r"^push[.]deploy-", "concurrency": 2},
+        ]
+    )
+    lanes = service._gated_lanes  # noqa: SLF001
+    payload = {"kind": "check", "name": "push.deploy-a"}
+    assert lanes.for_payload("effect", payload) is lanes.lanes[0]
+    assert (
+        lanes.for_payload("effect", {"kind": "push", "name": "push.deploy-a"}) is None
+    )
+    assert lanes.for_payload("change", {}) is None
+    assert lanes.for_payload("effect", {"kind": "check", "name": "free"}) is None
 
 
 # --- pure helpers ------------------------------------------------------

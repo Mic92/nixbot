@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
 from .db_gen import work_queue as q
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 
 class TransientError(Exception):
@@ -57,10 +60,25 @@ class WorkQueue:
             is not None
         )
 
-    async def claim_next(self) -> WorkItem | None:
-        """Claim the oldest pending item whose dedup key is idle."""
+    async def pending_candidates(
+        self,
+        *,
+        after_created_at: datetime | None = None,
+        after_id: int = 0,
+    ) -> list[q.PendingWorkCandidatesRow]:
+        """Queue-eligible ordered hints; the claim query rechecks eligibility."""
+        return list(
+            await q.pending_work_candidates(
+                self.pool,
+                after_created_at=after_created_at,
+                after_id=after_id,
+            )
+        )
+
+    async def claim_next(self, *, candidate_id: int = 0) -> WorkItem | None:
+        """Claim the oldest eligible item or one candidate (0 means any)."""
         try:
-            row = await self._claim_row()
+            row = await self._claim_row(candidate_id)
         except asyncpg.UniqueViolationError:
             # Lost the running slot (see work_queue_running_uniq);
             # the item stays pending for a later pass.
@@ -75,7 +93,13 @@ class WorkQueue:
             attempts=row.attempts,
         )
 
-    async def _claim_row(self) -> q.ClaimNextWorkItemRow | None:
+    async def _claim_row(
+        self, candidate_id: int
+    ) -> q.ClaimNextWorkItemRow | q.ClaimCandidateWorkItemRow | None:
+        if candidate_id:
+            return await q.claim_candidate_work_item(
+                self.pool, candidate_id=candidate_id
+            )
         return await q.claim_next_work_item(self.pool)
 
     async def finish(self, item_id: int, *, error: str | None = None) -> None:
@@ -96,6 +120,25 @@ class WorkQueue:
         except asyncpg.UniqueViolationError:
             return False
         return n > 0
+
+    async def release_unstarted(self, item_id: int) -> str:
+        """Put a claimed but unstarted item back without charging a retry.
+
+        Returns "released" when the claim returned to pending, "superseded"
+        when an identical pending intent already covers the work and this
+        claim was settled failed, or "unchanged" when the row is no longer
+        a matching running claim.
+        """
+        try:
+            released = await q.release_unstarted_work(self.pool, id_=item_id)
+        except asyncpg.UniqueViolationError:
+            # An identical enqueue committed after the UPDATE's snapshot.
+            released = 0
+        if released:
+            return "released"
+        if await q.fail_superseded_unstarted_work(self.pool, id_=item_id):
+            return "superseded"
+        return "unchanged"
 
     async def settle_interrupted(self) -> None:
         """Startup: requeue work the previous process died holding.

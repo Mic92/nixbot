@@ -11,6 +11,10 @@ __all__: collections.abc.Sequence[str] = (
     "MetricsAttributeCountsRow",
     "MetricsBuildCountsRow",
     "MetricsBuildDurationRow",
+    "MetricsEffectCheckAgesRow",
+    "MetricsEffectCheckCountsRow",
+    "MetricsEffectCheckReadyWorkRow",
+    "MetricsEffectCheckWorkRow",
     "MetricsEffectCountsRow",
     "MetricsEffectOldestRunningRow",
     "MetricsEvalDurationRow",
@@ -39,6 +43,11 @@ __all__: collections.abc.Sequence[str] = (
     "metrics_build_counts",
     "metrics_build_duration",
     "metrics_build_oldest_active",
+    "metrics_effect_check_ages",
+    "metrics_effect_check_counts",
+    "metrics_effect_check_oldest_running",
+    "metrics_effect_check_ready_work",
+    "metrics_effect_check_work",
     "metrics_effect_counts",
     "metrics_effect_oldest_running",
     "metrics_eval_duration",
@@ -327,6 +336,21 @@ class MetricsWorkQueueOldestRow:
 
 
 @dataclasses.dataclass()
+class MetricsEffectCheckWorkRow:
+    name: str
+    status: str
+    count: int
+    age: float
+
+
+@dataclasses.dataclass()
+class MetricsEffectCheckReadyWorkRow:
+    name: str
+    count: int
+    age: float
+
+
+@dataclasses.dataclass()
 class MetricsEffectCountsRow:
     owner: str
     status: str
@@ -337,6 +361,18 @@ class MetricsEffectCountsRow:
 class MetricsEffectOldestRunningRow:
     owner: str
     age: float
+
+
+@dataclasses.dataclass()
+class MetricsEffectCheckCountsRow:
+    status: str
+    count: int
+
+
+@dataclasses.dataclass()
+class MetricsEffectCheckAgesRow:
+    active_age: float
+    pending_age: float
 
 
 @dataclasses.dataclass()
@@ -657,6 +693,34 @@ SELECT kind, status, extract(epoch FROM now() - min(created_at))::float AS age
 FROM work_queue WHERE status IN ('pending', 'running') GROUP BY kind, status
 """
 
+METRICS_EFFECT_CHECK_WORK: typing.Final[str] = """-- name: MetricsEffectCheckWork :many
+SELECT coalesce(payload->>'name', '')::text AS name, status,
+       count(*) AS count,
+       greatest(extract(epoch FROM now() - min(created_at)), 0)::float AS age
+FROM work_queue
+WHERE kind = 'effect' AND payload->>'kind' = 'check'
+  AND status IN ('pending', 'running')
+GROUP BY payload->>'name', status
+"""
+
+METRICS_EFFECT_CHECK_READY_WORK: typing.Final[str] = """-- name: MetricsEffectCheckReadyWork :many
+SELECT coalesce(w.payload->>'name', '')::text AS name, count(*) AS count,
+       greatest(extract(epoch FROM now() - min(greatest(w.created_at,
+           coalesce(w.not_before, w.created_at)))), 0)::float AS age
+FROM work_queue w
+WHERE w.kind = 'effect' AND w.payload->>'kind' = 'check'
+  AND w.status = 'pending'
+  AND (w.not_before IS NULL OR w.not_before <= now())
+  AND NOT EXISTS (
+    SELECT 1 FROM work_queue r
+    WHERE r.dedup_key = w.dedup_key
+      AND (r.status = 'running'
+           OR (r.status = 'pending'
+               AND (r.created_at, r.id) < (w.created_at, w.id)))
+  )
+GROUP BY w.payload->>'name'
+"""
+
 METRICS_BUILD_OLDEST_ACTIVE: typing.Final[str] = """-- name: MetricsBuildOldestActive :one
 SELECT coalesce(extract(epoch FROM now() - min(created_at)), 0)::float AS age
 FROM builds WHERE status IN ('pending', 'evaluating', 'building')
@@ -669,6 +733,23 @@ SELECT owner, status, count(*) AS count FROM effect_runs GROUP BY owner, status
 METRICS_EFFECT_OLDEST_RUNNING: typing.Final[str] = """-- name: MetricsEffectOldestRunning :many
 SELECT owner, extract(epoch FROM now() - min(started_at))::float AS age
 FROM effect_runs WHERE status IN ('pending', 'running') GROUP BY owner
+"""
+
+METRICS_EFFECT_CHECK_COUNTS: typing.Final[str] = """-- name: MetricsEffectCheckCounts :many
+SELECT status, count(*) AS count FROM effect_runs WHERE kind = 'check' GROUP BY status
+"""
+
+METRICS_EFFECT_CHECK_OLDEST_RUNNING: typing.Final[str] = """-- name: MetricsEffectCheckOldestRunning :one
+SELECT coalesce(extract(epoch FROM now() - min(started_at)), 0)::float AS age
+FROM effect_runs WHERE kind = 'check' AND status IN ('pending', 'running')
+"""
+
+METRICS_EFFECT_CHECK_AGES: typing.Final[str] = """-- name: MetricsEffectCheckAges :one
+SELECT greatest(coalesce(extract(epoch FROM now() - min(started_at)
+           FILTER (WHERE status = 'running')), 0), 0)::float AS active_age,
+       greatest(coalesce(extract(epoch FROM now() - min(started_at)
+           FILTER (WHERE status = 'pending')), 0), 0)::float AS pending_age
+FROM effect_runs WHERE kind = 'check' AND status IN ('pending', 'running')
 """
 
 METRICS_SCHEDULE_LAG: typing.Final[str] = """-- name: MetricsScheduleLag :one
@@ -1214,6 +1295,20 @@ def metrics_work_queue_oldest(conn: ConnectionLike) -> QueryResults[MetricsWorkQ
     return QueryResults(conn, METRICS_WORK_QUEUE_OLDEST, _decode_hook)
 
 
+def metrics_effect_check_work(conn: ConnectionLike) -> QueryResults[MetricsEffectCheckWorkRow]:
+    def _decode_hook(row: asyncpg.Record) -> MetricsEffectCheckWorkRow:
+        return MetricsEffectCheckWorkRow(name=row[0], status=row[1], count=row[2], age=row[3])
+
+    return QueryResults(conn, METRICS_EFFECT_CHECK_WORK, _decode_hook)
+
+
+def metrics_effect_check_ready_work(conn: ConnectionLike) -> QueryResults[MetricsEffectCheckReadyWorkRow]:
+    def _decode_hook(row: asyncpg.Record) -> MetricsEffectCheckReadyWorkRow:
+        return MetricsEffectCheckReadyWorkRow(name=row[0], count=row[1], age=row[2])
+
+    return QueryResults(conn, METRICS_EFFECT_CHECK_READY_WORK, _decode_hook)
+
+
 async def metrics_build_oldest_active(conn: ConnectionLike) -> float | None:
     row = await conn.fetchrow(METRICS_BUILD_OLDEST_ACTIVE)
     if row is None:
@@ -1233,6 +1328,27 @@ def metrics_effect_oldest_running(conn: ConnectionLike) -> QueryResults[MetricsE
         return MetricsEffectOldestRunningRow(owner=row[0], age=row[1])
 
     return QueryResults(conn, METRICS_EFFECT_OLDEST_RUNNING, _decode_hook)
+
+
+def metrics_effect_check_counts(conn: ConnectionLike) -> QueryResults[MetricsEffectCheckCountsRow]:
+    def _decode_hook(row: asyncpg.Record) -> MetricsEffectCheckCountsRow:
+        return MetricsEffectCheckCountsRow(status=row[0], count=row[1])
+
+    return QueryResults(conn, METRICS_EFFECT_CHECK_COUNTS, _decode_hook)
+
+
+async def metrics_effect_check_oldest_running(conn: ConnectionLike) -> float | None:
+    row = await conn.fetchrow(METRICS_EFFECT_CHECK_OLDEST_RUNNING)
+    if row is None:
+        return None
+    return row[0]
+
+
+async def metrics_effect_check_ages(conn: ConnectionLike) -> MetricsEffectCheckAgesRow | None:
+    row = await conn.fetchrow(METRICS_EFFECT_CHECK_AGES)
+    if row is None:
+        return None
+    return MetricsEffectCheckAgesRow(active_age=row[0], pending_age=row[1])
 
 
 async def metrics_schedule_lag(conn: ConnectionLike) -> MetricsScheduleLagRow | None:

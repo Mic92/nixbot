@@ -333,6 +333,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
         identity_issuer=identity_issuer,
     )
     ctx = app.state.web_context
+    ctx.effect_check_lanes = service.effect_check_lanes
     authz = AuthzConfig(
         admins=config.admins,
         allow_unauthenticated_control=config.allow_unauthenticated_control,
@@ -551,7 +552,8 @@ async def run_service(config: Config) -> None:
         # Drain in-flight builds (reap nix children, leave interrupted
         # work resumable). Before pool.terminate(): the unwinding tasks
         # still touch the database.
-        await service.aclose()
-        # Drop connections without waiting: a clean close would block
-        # shutdown on whatever the cancelled tasks still hold.
-        service.pool.terminate()
+        try:
+            await service.aclose()
+        finally:
+            # Drop connections even if shutdown cleanup itself fails.
+            service.pool.terminate()

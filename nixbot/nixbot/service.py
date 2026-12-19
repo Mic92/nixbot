@@ -13,10 +13,12 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import Enum, StrEnum, auto
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
 
 from . import approval, db, discovery, restart_dispatch, schedule_runner
+from .check_flow import CheckFlow, bind_check_flow, reset_check_flow
 from .config import ScheduleWhen
 from .db import BuildStatus
 from .db_gen import approvals as approvals_q
@@ -70,6 +72,7 @@ from .work_queue import (
 )
 
 if TYPE_CHECKING:
+    import re
     from collections.abc import AsyncIterator, Coroutine, Sequence
 
     import asyncpg
@@ -78,6 +81,7 @@ if TYPE_CHECKING:
     from .config import Config
     from .db import BuildRecord
     from .db_gen.models import Project
+    from .db_gen.work_queue import PendingWorkCandidatesRow
     from .forge import GiteaClient, GitHubAppClient, GitlabClient
     from .orchestrator import Orchestrator
     from .polling import PolledRepository
@@ -92,6 +96,21 @@ _STATIC_CREDENTIALS = StaticCredentialsProvider()
 DISCOVERY_INTERVAL = 60 * 60
 REFRESH_COOLDOWN = 60
 MAINTENANCE_INTERVAL = 60 * 60
+MAX_REPORTED_WAITING = 4096
+
+
+class _AdmissionScan(Enum):
+    CONTINUE = auto()
+
+
+class _WorkOutcome(StrEnum):
+    """Dispatcher attempt settlement, distinct from a check's own outcome."""
+
+    COMPLETED = "completed"
+    RETRIED = "retried"
+    FAILED = "failed"
+    ERRORED = "errored"
+    CANCELLED = "cancelled"
 
 
 class PullBasedCredentialsProvider:
@@ -193,6 +212,99 @@ class RetryingReporter:
 
 
 @dataclass
+class EffectCheckLane:
+    """One process-local admission lane for effect checks."""
+
+    pattern: re.Pattern[str]
+    concurrency: int
+    slots: asyncio.Semaphore = field(init=False)
+    active: int = field(init=False, default=0)
+    last_completed_timestamp: float = field(init=False, default=0)
+    _active_started: dict[int, float] = field(init=False, default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.slots = asyncio.Semaphore(self.concurrency)
+
+    async def acquire(self) -> None:
+        await self.slots.acquire()
+        self.active += 1
+
+    def release(self) -> None:
+        self.active -= 1
+        self.slots.release()
+
+    def started(self, item_id: int) -> None:
+        self._active_started[item_id] = time.monotonic()
+
+    def finished(self, item_id: int, *, completed: bool) -> None:
+        started = self._active_started.pop(item_id, None)
+        if started is not None and completed:
+            self.last_completed_timestamp = time.time()
+
+    @property
+    def oldest_active_age_seconds(self) -> float:
+        if not self._active_started:
+            return 0
+        return max(0, time.monotonic() - min(self._active_started.values()))
+
+
+@dataclass
+class EffectCheckLanes:
+    lanes: list[EffectCheckLane]
+
+    def for_name(self, name: str) -> EffectCheckLane | None:
+        # Search is intentionally unanchored; first match wins.
+        return next((lane for lane in self.lanes if lane.pattern.search(name)), None)
+
+    def for_payload(self, kind: str, payload: dict[str, Any]) -> EffectCheckLane | None:
+        if kind != "effect" or payload.get("kind") != "check":
+            return None
+        name = payload.get("name")
+        if not isinstance(name, str):
+            return None
+        return self.for_name(name)
+
+
+def _check_identity_fields(
+    work_id: int,
+    kind: str,
+    payload: dict[str, Any],
+    pattern: str | None,
+) -> dict[str, Any] | None:
+    if kind != "effect" or payload.get("kind") != "check":
+        return None
+    name = payload.get("name")
+    if not isinstance(name, str):
+        return None
+    build_id = payload.get("build_id")
+    return {
+        "work_id": work_id,
+        "build_id": build_id if isinstance(build_id, int) else None,
+        "check": name,
+        "pattern": pattern,
+    }
+
+
+def _check_flow_for_item(
+    item: WorkItem, lane: EffectCheckLane | None
+) -> CheckFlow | None:
+    fields = _check_identity_fields(
+        item.id,
+        item.kind,
+        item.payload,
+        lane.pattern.pattern if lane is not None else None,
+    )
+    if fields is None:
+        return None
+    return CheckFlow(
+        work_id=fields["work_id"],
+        build_id=fields["build_id"],
+        check=fields["check"],
+        pattern=fields["pattern"],
+    )
+
+
+@dataclass
 class CIService:
     config: Config
     pool: asyncpg.Pool
@@ -218,6 +330,39 @@ class CIService:
     # rows started after this are live deploys, not crash leftovers.
     _started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     event_listings: EventListingCache = field(default_factory=EventListingCache)
+    _gated_lanes: EffectCheckLanes = field(init=False)
+    # A spawned task may be cancelled before its first instruction. Track
+    # its claim, slot and item until it begins, so shutdown can return both.
+    _waiting_claims: dict[int, tuple[WorkQueue, EffectCheckLane, WorkItem]] = field(
+        default_factory=dict
+    )
+    _candidate_cursor: tuple[datetime, int] | None = None
+    _admission_generation: int = 0
+    # Latest waiting reason per work id, bounded by insertion order.
+    _reported_waiting: dict[int, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._gated_lanes = EffectCheckLanes(
+            [
+                EffectCheckLane(lane.compiled_pattern, lane.concurrency)
+                for lane in self.config.gated_effect_lanes
+            ]
+        )
+        if self.config.gated_effect_lanes:
+            logger.info(
+                "effect check admission lanes configured",
+                extra={
+                    "lanes": [
+                        {"pattern": lane.pattern, "concurrency": lane.concurrency}
+                        for lane in self.config.gated_effect_lanes
+                    ]
+                },
+            )
+
+    @property
+    def effect_check_lanes(self) -> EffectCheckLanes:
+        """Process-local lane state for observability."""
+        return self._gated_lanes
 
     @property
     def forge_pr(self) -> ForgePrClient:
@@ -253,6 +398,38 @@ class CIService:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        for item_id, (queue, lane, item) in list(self._waiting_claims.items()):
+            flow = _check_flow_for_item(item, lane)
+            fields = flow.fields() if flow is not None else {"work_id": item_id}
+            try:
+                result = await queue.release_unstarted(item_id)
+            except Exception:
+                logger.exception("unstarted work release failed", extra=fields)
+            else:
+                if result == "superseded":
+                    logger.info(
+                        "effect check lane work settled unstarted",
+                        extra={**fields, "settlement": "superseded"},
+                    )
+                elif result == "unchanged":
+                    logger.warning(
+                        "effect check lane work release unchanged",
+                        extra={**fields, "settlement": "unchanged"},
+                    )
+                elif result == "released":
+                    logger.info(
+                        "effect check lane work released unstarted",
+                        extra={**fields, "settlement": "released"},
+                    )
+                else:
+                    logger.warning(
+                        "effect check lane work release unknown",
+                        extra={**fields, "settlement": result},
+                    )
+            finally:
+                lane.release()
+                self._waiting_claims.pop(item_id, None)
+                self._forget_waiting(item_id)
 
     # -- change ingestion (ChangeSink for webhooks/reconciliation) -------
 
@@ -615,29 +792,247 @@ class CIService:
     def wake_work(self) -> None:
         self._work_event.set()
 
+    def _rewind_admission(self) -> None:
+        self._candidate_cursor = None
+        self._admission_generation += 1
+
+    def _forget_waiting(self, work_id: int) -> None:
+        self._reported_waiting.pop(work_id, None)
+
+    def _log_check_admitted(self, item: WorkItem, lane: EffectCheckLane | None) -> None:
+        flow = _check_flow_for_item(item, lane)
+        if flow is None:
+            return
+        self._forget_waiting(item.id)
+        logger.info("effect check lane work admitted", extra=flow.fields())
+
+    def _log_check_waiting(
+        self,
+        candidate: PendingWorkCandidatesRow,
+        payload: dict[str, Any],
+        lane: EffectCheckLane | None,
+        reason: str,
+    ) -> None:
+        if self._reported_waiting.get(candidate.id_) == reason:
+            return
+        fields = _check_identity_fields(
+            candidate.id_,
+            candidate.kind,
+            payload,
+            lane.pattern.pattern if lane is not None else None,
+        )
+        if fields is None:
+            return
+        self._reported_waiting.pop(candidate.id_, None)
+        self._reported_waiting[candidate.id_] = reason
+        while len(self._reported_waiting) > MAX_REPORTED_WAITING:
+            self._reported_waiting.pop(next(iter(self._reported_waiting)))
+        logger.info(
+            "effect check lane work waiting",
+            extra={**fields, "reason": reason},
+        )
+
+    async def _settle_invalid_candidate(
+        self,
+        queue: WorkQueue,
+        candidate: PendingWorkCandidatesRow,
+        reason: str,
+    ) -> None:
+        logger.warning(
+            "invalid work candidate payload",
+            extra={"work_id": candidate.id_, "reason": reason},
+        )
+        try:
+            await queue.finish(
+                candidate.id_, error=f"invalid work candidate payload: {reason}"
+            )
+        finally:
+            self._forget_waiting(candidate.id_)
+
+    async def _claim_admitted(  # noqa: C901
+        self, queue: WorkQueue
+    ) -> tuple[WorkItem, EffectCheckLane | None] | _AdmissionScan | None:
+        if not self._gated_lanes.lanes:
+            item = await queue.claim_next()
+            if item is None:
+                return None
+            self._log_check_admitted(item, None)
+            return item, None
+        # Keyset-paged, queue-eligible hints. ClaimCandidateWorkItem rechecks
+        # eligibility. The cursor advances across unrelated admissions and is
+        # rewound only when a completion can make older work eligible.
+        for _ in range(8):
+            generation = self._admission_generation
+            cursor = self._candidate_cursor
+            candidates = await queue.pending_candidates(
+                after_created_at=cursor[0] if cursor is not None else None,
+                after_id=cursor[1] if cursor is not None else 0,
+            )
+            if generation != self._admission_generation:
+                continue
+            if not candidates:
+                self._candidate_cursor = None
+                return None
+            for candidate in candidates:
+                if generation != self._admission_generation:
+                    break
+                admitted = await self._claim_candidate(queue, candidate)
+                if admitted is not None:
+                    admitted_item, lane = admitted
+                    if generation == self._admission_generation:
+                        self._candidate_cursor = (candidate.created_at, candidate.id_)
+                    self._log_check_admitted(admitted_item, lane)
+                    return admitted
+                if generation != self._admission_generation:
+                    break
+                self._candidate_cursor = (candidate.created_at, candidate.id_)
+        return _AdmissionScan.CONTINUE
+
+    async def _claim_candidate(
+        self, queue: WorkQueue, candidate: PendingWorkCandidatesRow
+    ) -> tuple[WorkItem, EffectCheckLane | None] | None:
+        try:
+            payload = json.loads(candidate.payload)
+        except json.JSONDecodeError:
+            payload = None
+        if not isinstance(payload, dict):
+            await self._settle_invalid_candidate(
+                queue, candidate, "payload is not a JSON object"
+            )
+            return None
+        if (
+            candidate.kind == "effect"
+            and payload.get("kind") == "check"
+            and not isinstance(payload.get("name"), str)
+        ):
+            await self._settle_invalid_candidate(
+                queue, candidate, "check name must be a string"
+            )
+            return None
+        lane = self._gated_lanes.for_payload(candidate.kind, payload)
+        if lane is not None and lane.slots.locked():
+            self._log_check_waiting(candidate, payload, lane, "lane_saturated")
+            return None
+        if lane is not None:
+            await lane.acquire()  # Free: does not wait.
+        try:
+            item = await queue.claim_next(candidate_id=candidate.id_)
+        except BaseException:
+            if lane is not None:
+                lane.release()
+            self._forget_waiting(candidate.id_)
+            raise
+        if item is not None:
+            return item, lane
+        if lane is not None:
+            lane.release()
+        self._log_check_waiting(candidate, payload, lane, "claim_contended")
+        return None
+
     async def work_loop(self) -> None:
-        """Single dispatcher: claims queued intent and executes it."""
+        """Single dispatcher: admits queued intent before marking it running."""
         queue = WorkQueue(self.pool)
         while True:
             try:
-                item = await queue.claim_next()
+                admitted = await self._claim_admitted(queue)
             except Exception:
                 logger.exception("work claim failed")
-                item = None
-            if item is None:
+                admitted = None
+            if isinstance(admitted, _AdmissionScan):
+                continue
+            if admitted is None:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._work_event.wait(), timeout=5)
                 self._work_event.clear()
                 continue
-            self._spawn(self._execute_work(queue, item))
+            item, lane = admitted
+            if lane is None:
+                if _check_flow_for_item(item, None) is not None:
+                    self._spawn(self._run_check_work(None, queue, item))
+                else:
+                    self._spawn(self._execute_work(queue, item))
+                continue
+            self._waiting_claims[item.id] = (queue, lane, item)
+            self._spawn(self._run_gated_work(lane, queue, item))
+
+    async def _run_gated_work(
+        self, lane: EffectCheckLane, queue: WorkQueue, item: WorkItem
+    ) -> None:
+        await self._run_check_work(lane, queue, item)
+
+    async def _run_check_work(
+        self,
+        lane: EffectCheckLane | None,
+        queue: WorkQueue,
+        item: WorkItem,
+    ) -> None:
+        if lane is not None:
+            self._waiting_claims.pop(item.id, None)
+            lane.started(item.id)
+        flow = _check_flow_for_item(item, lane)
+        if flow is None:
+            await self._execute_work(queue, item)
+            return
+        started_at = time.monotonic()
+        logger.info("effect check lane work started", extra=flow.fields())
+        outcome = _WorkOutcome.ERRORED
+        try:
+            outcome = await self._execute_work(queue, item, check_flow=flow)
+        except asyncio.CancelledError:
+            outcome = _WorkOutcome.CANCELLED
+            raise
+        except Exception:
+            logger.exception("effect check lane work failed", extra=flow.fields())
+            outcome = _WorkOutcome.ERRORED
+            raise
+        finally:
+            duration = round(max(0.0, time.monotonic() - started_at), 3)
+            if lane is not None:
+                completed = outcome in {
+                    _WorkOutcome.COMPLETED,
+                    _WorkOutcome.RETRIED,
+                    _WorkOutcome.FAILED,
+                }
+                lane.finished(item.id, completed=completed)
+                lane.release()
+            logger.info(
+                "effect check lane work finished",
+                extra={
+                    **flow.fields(),
+                    "outcome": outcome.value,
+                    "duration_seconds": duration,
+                },
+            )
+            self._work_event.set()
 
     async def drain_work(self) -> None:
         """Execute claimable work to completion (tests)."""
         queue = WorkQueue(self.pool)
-        while (item := await queue.claim_next()) is not None:
-            await self._execute_work(queue, item)
+        while True:
+            admitted = await self._claim_admitted(queue)
+            if isinstance(admitted, _AdmissionScan):
+                continue
+            if admitted is None:
+                return
+            item, lane = admitted
+            if lane is None:
+                if _check_flow_for_item(item, None) is not None:
+                    await self._run_check_work(None, queue, item)
+                else:
+                    await self._execute_work(queue, item)
+            else:
+                await self._run_gated_work(lane, queue, item)
 
-    async def _execute_work(self, queue: WorkQueue, item: WorkItem) -> None:
+    async def _execute_work(
+        self,
+        queue: WorkQueue,
+        item: WorkItem,
+        *,
+        check_flow: CheckFlow | None = None,
+    ) -> _WorkOutcome:
+        token = bind_check_flow(check_flow)
+        fields = check_flow.fields() if check_flow is not None else {}
+        outcome = _WorkOutcome.FAILED
         try:
             await self._dispatch_work(item)
         except TransientError as e:
@@ -650,26 +1045,42 @@ class CIService:
                 logger.warning(
                     "work item failed, retrying",
                     extra={
+                        **fields,
                         "work_id": item.id,
                         "kind": item.kind,
                         "in": delay,
                         "error": str(e),
                     },
                 )
+                outcome = _WorkOutcome.RETRIED
             else:
                 logger.exception(
                     "work item failed, giving up",
-                    extra={"work_id": item.id, "kind": item.kind, "error": str(e)},
+                    extra={
+                        **fields,
+                        "work_id": item.id,
+                        "kind": item.kind,
+                        "error": str(e),
+                    },
                 )
                 await queue.finish(item.id, error=str(e))
+                outcome = _WorkOutcome.FAILED
         except Exception as e:
-            logger.exception("work item failed", extra={"work_id": item.id})
+            logger.exception(
+                "work item failed",
+                extra={**fields, "work_id": item.id},
+            )
             await queue.finish(item.id, error=str(e) or type(e).__name__)
+            outcome = _WorkOutcome.FAILED
         else:
             await queue.finish(item.id)
+            outcome = _WorkOutcome.COMPLETED
         finally:
+            reset_check_flow(token)
             # A deferred same-key item may be claimable now.
+            self._rewind_admission()
             self._work_event.set()
+        return outcome
 
     async def _dispatch_work(self, item: WorkItem) -> None:
         payload = item.payload
