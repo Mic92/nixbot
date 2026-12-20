@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
 from .db_gen import work_queue as q
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 
 class TransientError(Exception):
@@ -57,10 +60,11 @@ class WorkQueue:
             is not None
         )
 
-    async def claim_next(self) -> WorkItem | None:
-        """Claim the oldest pending item whose dedup key is idle."""
+    async def claim_next(self, held: Collection[str] = ()) -> WorkItem | None:
+        """Claim the oldest pending item whose dedup key is idle. Items
+        of a `held` kind stay pending."""
         try:
-            row = await self._claim_row()
+            row = await self._claim_row(held)
         except asyncpg.UniqueViolationError:
             # Lost the running slot (see work_queue_running_uniq);
             # the item stays pending for a later pass.
@@ -75,8 +79,10 @@ class WorkQueue:
             attempts=row.attempts,
         )
 
-    async def _claim_row(self) -> q.ClaimNextWorkItemRow | None:
-        return await q.claim_next_work_item(self.pool)
+    async def _claim_row(
+        self, held: Collection[str] = ()
+    ) -> q.ClaimNextWorkItemRow | None:
+        return await q.claim_next_work_item(self.pool, held=list(held))
 
     async def finish(self, item_id: int, *, error: str | None = None) -> None:
         await q.finish_work_item(
