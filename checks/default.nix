@@ -25,4 +25,5 @@ in
   nixbot = import ./nixbot.nix checkArgs;
   nixbot-gitlab = import ./nixbot-gitlab.nix checkArgs;
   nixbot-workload-identity = import ./nixbot-workload-identity.nix checkArgs;
+  nixbot-restart-after-effects = import ./nixbot-restart-after-effects.nix checkArgs;
 }
