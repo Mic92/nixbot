@@ -23,6 +23,7 @@ from ..auth import is_admin, same_origin  # noqa: TID252
 from ..db_gen import maintenance as maint_gen  # noqa: TID252
 from ..db_gen import projects as proj_gen  # noqa: TID252
 from ..hook_secrets import WebhookSecrets  # noqa: TID252
+from ..restart_gate import RestartPending  # noqa: TID252
 from ..schedules import ScheduledEffectsStore  # noqa: TID252
 
 if TYPE_CHECKING:
@@ -456,9 +457,15 @@ class _ControlRoutes:
         )
         if match is None:
             raise HTTPException(status_code=404, detail="unknown schedule")
-        run_id = await self.backend.run_scheduled_now(
-            project["id"], schedule, effect, match["when_spec"]
-        )
+        try:
+            run_id = await self.backend.run_scheduled_now(
+                project["id"], schedule, effect, match["when_spec"]
+            )
+        except RestartPending as e:
+            raise HTTPException(
+                status_code=503,
+                detail="nixbot restarts when its running effects end; try again then",
+            ) from e
         return {"run_id": run_id, "action": "run"}
 
     async def regenerate_webhook_secret(

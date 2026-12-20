@@ -84,6 +84,32 @@ async def maybe_run_effects(  # noqa: PLR0913
         pr_number=event.pr_number,
         allowed=allowed,
     )
+    # A stop between the claim and the queue items loses the effects of
+    # this build for good, so a restart for a reload waits for this.
+    async with o.restart_gate.hold():
+        await _claim_and_record(
+            o,
+            event,
+            build,
+            worktree_path,
+            ctx,
+            allowed=allowed,
+            only=only,
+            force_run=force_run,
+        )
+
+
+async def _claim_and_record(  # noqa: PLR0913
+    o: Orchestrator,
+    event: ChangeEvent,
+    build: BuildRecord,
+    worktree_path: Path,
+    ctx: dict[str, object],
+    *,
+    allowed: bool,
+    only: list[str] | None,
+    force_run: bool,
+) -> None:
     if allowed and not await _claim_effects(o, build, only):
         # Deploys are not idempotent, so a claimed build never re-runs.
         logger.info("effects not run: already claimed for this build", extra=ctx)

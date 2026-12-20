@@ -39,11 +39,14 @@ DO NOTHING;
 -- bottom-up.
 -- It also waits 10 seconds after it arrives: a restack's webhooks land
 -- in any order, and the hold only sees a base PR that is already queued.
+-- `held` kinds stay pending: a restart that waits for the running
+-- effects starts no new ones.
 UPDATE work_queue SET status = 'running', claimed_at = now()
 WHERE id = (
     SELECT id FROM work_queue w
     WHERE w.status = 'pending'
       AND (w.not_before IS NULL OR w.not_before <= now())
+      AND w.kind <> ALL(sqlc.arg(held)::text[])
       AND NOT EXISTS (
         SELECT 1 FROM work_queue r
         WHERE r.dedup_key = w.dedup_key

@@ -19,6 +19,7 @@ from nixbot.bootstrap import build_service
 from nixbot.db_gen import builds as builds_q
 from nixbot.events import BuildResult, ChangeEvent, NullStatusReporter
 from nixbot.executor import attribute_log_path
+from nixbot.restart_gate import RestartPending
 from nixbot.service import RetryingReporter, repo_info
 from nixbot.status import StatusPostError, _raise_for_status
 from nixbot.visibility import AccessCache, VisibilityService
@@ -63,6 +64,7 @@ class FakeBackend:
     cancelled: list[int] = field(default_factory=list)
     attr_cancels: list[tuple[int, str]] = field(default_factory=list)
     scheduled_runs: list[tuple[int, str, str, str]] = field(default_factory=list)
+    restart_pending: bool = False
     refreshes: int = 0
     activated: list[int] = field(default_factory=list)
     approvals: list[tuple[int, int, str | None]] = field(default_factory=list)
@@ -108,6 +110,8 @@ class FakeBackend:
     async def run_scheduled_now(
         self, project_id: int, schedule_name: str, effect: str, when_spec: str
     ) -> int:
+        if self.restart_pending:
+            raise RestartPending
         self.scheduled_runs.append((project_id, schedule_name, effect, when_spec))
         return len(self.scheduled_runs)
 
@@ -1301,3 +1305,13 @@ def test_api_attr_and_effects_control(harness: WebHarness) -> None:
         == 404
     )
     assert harness.post(f"{base}/effects/restart?kind=comment", ROOT).status_code == 400
+
+
+def test_api_run_schedule_during_the_wait_for_a_restart(
+    harness: WebHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = "/api/repos/github/acme/widget/schedules/nightly/effects/deploy/run"
+    before = len(BACKEND.scheduled_runs)
+    monkeypatch.setattr(BACKEND, "restart_pending", True)
+    assert harness.post(url, ROOT).status_code == 503
+    assert len(BACKEND.scheduled_runs) == before

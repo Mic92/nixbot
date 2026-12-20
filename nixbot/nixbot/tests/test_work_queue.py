@@ -243,3 +243,16 @@ async def test_stacked_prs_always_drain(pool: asyncpg.Pool, seed: int) -> None:
         " payload->>'head_ref' AS head FROM work_queue WHERE status = 'pending'"
     )
     assert [tuple(r) for r in stuck] == []
+
+
+async def test_claim_leaves_held_kinds_pending(pool: asyncpg.Pool) -> None:
+    queue = WorkQueue(pool)
+    await queue.enqueue("effect", "deploy")
+    await queue.enqueue("rerun", "build")
+    item = await queue.claim_next(held={"effect", "scheduled"})
+    assert item is not None
+    assert item.kind == "rerun"
+    assert await queue.claim_next(held={"effect", "scheduled"}) is None
+    item = await queue.claim_next()
+    assert item is not None
+    assert item.kind == "effect"

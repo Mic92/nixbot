@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import os
+import signal
 import socket
 import time
 from pathlib import Path
@@ -27,11 +29,12 @@ from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
 from nixbot.events import BuildResult, NullStatusReporter
 from nixbot.forge import DiscoveredRepo
+from nixbot.restart_gate import RestartPending
 from nixbot.schedule_runner import scheduled_worktree_id
 from nixbot.schedules import DueEffect, ScheduleWhen
 from nixbot.status import CommitStatusStore, PostedStatus, StatusState
 from nixbot.webhooks import ChangeRequest, CheckRerequested, PrApproved, PrClosed
-from nixbot.work_queue import MAX_WORK_ATTEMPTS
+from nixbot.work_queue import MAX_WORK_ATTEMPTS, WorkQueue
 
 from .support import (
     FakeGitlab,
@@ -1395,3 +1398,166 @@ async def test_health_serves_while_startup_blocks(
         runner.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await runner
+
+
+async def test_restart_waits_for_effects_and_builds_in_the_meantime(
+    service: CIService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restart that cuts an effect short records a good deploy as
+    failed. Builds resume, so they neither wait nor delay the restart."""
+    keys = ("deploy", "build", "late-deploy", "late-build")
+    started = {key: asyncio.Event() for key in keys}
+    release_effect = asyncio.Event()
+
+    async def dispatch(item: Any) -> None:
+        started[item.dedup_key].set()
+        if item.dedup_key == "deploy":
+            await release_effect.wait()
+        else:
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(service, "_dispatch_work", dispatch)
+    await service.enqueue_work("effect", "deploy", {})
+    await service.enqueue_work("rerun", "build", {})
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        await wait_started(started["deploy"], loop)
+        await wait_started(started["build"], loop)
+        service.request_restart()
+        await service.enqueue_work("effect", "late-deploy", {})
+        await service.enqueue_work("rerun", "late-build", {})
+        await wait_started(started["late-build"], loop)
+        assert not service.restart_ready.is_set()
+
+        release_effect.set()
+        await asyncio.wait_for(loop, timeout=30)
+        assert service.restart_ready.is_set()
+        assert not started["late-deploy"].is_set()
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'late-deploy'"
+            )
+            == "pending"
+        )
+    finally:
+        loop.cancel()
+        await service.aclose()
+
+
+async def test_restart_waits_for_a_section_that_holds_the_gate(
+    service: CIService,
+) -> None:
+    gate = service.orchestrator.restart_gate
+    entered: list[str] = []
+    leave = asyncio.Event()
+
+    async def section(name: str) -> None:
+        async with gate.hold():
+            entered.append(name)
+            await leave.wait()
+
+    first = asyncio.create_task(section("first"))
+    loop = asyncio.create_task(service.work_loop())
+    late = None
+    try:
+        await asyncio.sleep(0.1)
+        service.request_restart()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service.restart_ready.wait(), timeout=1)
+
+        leave.set()
+        await asyncio.wait_for(loop, timeout=30)
+        assert service.restart_ready.is_set()
+        # the shutdown is next: a new section must not start
+        late = asyncio.create_task(section("late"))
+        await asyncio.sleep(0.2)
+        assert entered == ["first"]
+    finally:
+        for task in (first, loop, late):
+            if task is not None:
+                task.cancel()
+        await service.aclose()
+
+
+async def test_manual_run_is_refused_during_the_wait_for_a_restart(
+    service: CIService,
+) -> None:
+    """Its row would be running before the restart, and recovery would
+    record it as interrupted."""
+    try:
+        service.request_restart()
+        with pytest.raises(RestartPending):
+            await service.run_scheduled_now(1, "nightly", "deploy", "{}")
+        assert await service.pool.fetchval("SELECT count(*) FROM effect_runs") == 0
+    finally:
+        await service.aclose()
+
+
+async def test_sighup_ends_the_service_for_a_restart(
+    postgres_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    config = make_config(postgres_dsn, tmp_path / "state", http_port=port)
+
+    started = asyncio.Event()
+
+    async def startup(service: object) -> None:
+        started.set()
+
+    monkeypatch.setattr("nixbot.bootstrap._startup", startup)
+    runner = asyncio.create_task(run_service(config))
+    try:
+        await wait_started(started, runner)
+        # the default action of SIGHUP would end the test run
+        assert signal.getsignal(signal.SIGHUP) is not signal.SIG_DFL
+        os.kill(os.getpid(), signal.SIGHUP)
+        await asyncio.wait_for(runner, timeout=30)
+    finally:
+        runner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await runner
+
+
+async def test_work_claimed_during_the_restart_request_does_not_start(
+    service: CIService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claimed = asyncio.Event()
+    go_on = asyncio.Event()
+    ran = False
+    claim_next = WorkQueue.claim_next
+
+    async def slow_claim(queue: WorkQueue, held: Any = ()) -> Any:
+        item = await claim_next(queue, held)
+        if item is not None:
+            claimed.set()
+            await go_on.wait()
+        return item
+
+    async def dispatch(item: Any) -> None:
+        nonlocal ran
+        ran = True
+
+    monkeypatch.setattr(WorkQueue, "claim_next", slow_claim)
+    monkeypatch.setattr(service, "_dispatch_work", dispatch)
+    await service.enqueue_work("effect", "deploy", {})
+    loop = asyncio.create_task(service.work_loop())
+    try:
+        await wait_started(claimed, loop)
+        service.request_restart()
+        go_on.set()
+        await asyncio.wait_for(loop, timeout=30)
+        assert service.restart_ready.is_set()
+        assert not ran
+        # as the next start does
+        await WorkQueue(service.pool).settle_interrupted()
+        assert (
+            await service.pool.fetchval(
+                "SELECT status FROM work_queue WHERE dedup_key = 'deploy'"
+            )
+            == "pending"
+        )
+    finally:
+        loop.cancel()
+        await service.aclose()

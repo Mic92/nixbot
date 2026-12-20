@@ -49,6 +49,7 @@ from .recovery import (
     settle_already_built,
 )
 from .repos import repo_info
+from .restart_gate import RestartPending
 from .schedules import DueEffect, ScheduledEffectsStore
 from .webhooks import (
     ChangeRequest,
@@ -92,6 +93,9 @@ _STATIC_CREDENTIALS = StaticCredentialsProvider()
 DISCOVERY_INTERVAL = 60 * 60
 REFRESH_COOLDOWN = 60
 MAINTENANCE_INTERVAL = 60 * 60
+
+# Work that a restart cannot resume: a started effect never runs again.
+UNRESUMABLE_KINDS = frozenset({"effect", "scheduled"})
 
 
 class PullBasedCredentialsProvider:
@@ -218,6 +222,10 @@ class CIService:
     # rows started after this are live deploys, not crash leftovers.
     _started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     event_listings: EventListingCache = field(default_factory=EventListingCache)
+    # request_restart sets the first. The dispatcher then claims no more
+    # UNRESUMABLE_KINDS work, and sets the second when that work has ended.
+    _restart_requested: bool = False
+    restart_ready: asyncio.Event = field(default_factory=asyncio.Event)
 
     @property
     def forge_pr(self) -> ForgePrClient:
@@ -586,6 +594,10 @@ class CIService:
         run_id to stay distinct from a sweep-loop due item, and this
         path never touches last_run, so the regular schedule is
         unaffected."""
+        if self._restart_requested:
+            # The run could not start before the restart, and recovery
+            # would record its row as interrupted.
+            raise RestartPending
         due = DueEffect(
             project_id=project_id,
             schedule_name=schedule_name,
@@ -612,15 +624,32 @@ class CIService:
         await WorkQueue(self.pool).enqueue(kind, dedup_key, payload, delay=delay)
         self._work_event.set()
 
+    def request_restart(self) -> None:
+        """Restart without the loss of an effect (SIGHUP). A stop cuts the
+        running effects short, and recovery then records them as failed.
+        Here they end first, and no new one starts. Other work goes on,
+        and does not delay the restart: recovery resumes it."""
+        logger.info("restart requested: waiting for the running effects")
+        self._restart_requested = True
+        self._work_event.set()
+
     def wake_work(self) -> None:
         self._work_event.set()
 
     async def work_loop(self) -> None:
-        """Single dispatcher: claims queued intent and executes it."""
+        """Single dispatcher: claims queued intent and executes it.
+        Returns only for a restart (see request_restart)."""
         queue = WorkQueue(self.pool)
-        while True:
+        unresumable: set[asyncio.Task] = set()
+
+        def ended(task: asyncio.Task) -> None:
+            unresumable.discard(task)
+            self._work_event.set()
+
+        while unresumable or not self._restart_requested:
+            held = UNRESUMABLE_KINDS if self._restart_requested else ()
             try:
-                item = await queue.claim_next()
+                item = await queue.claim_next(held)
             except Exception:
                 logger.exception("work claim failed")
                 item = None
@@ -629,7 +658,17 @@ class CIService:
                     await asyncio.wait_for(self._work_event.wait(), timeout=5)
                 self._work_event.clear()
                 continue
-            self._spawn(self._execute_work(queue, item))
+            if self._restart_requested and item.kind in UNRESUMABLE_KINDS:
+                # The request came during the claim. The item stays
+                # claimed, and the next start puts it back
+                # (WorkQueue.settle_interrupted).
+                continue
+            task = self._spawn(self._execute_work(queue, item))
+            if item.kind in UNRESUMABLE_KINDS:
+                unresumable.add(task)
+                task.add_done_callback(ended)
+        await self.orchestrator.restart_gate.shut()
+        self.restart_ready.set()
 
     async def drain_work(self) -> None:
         """Execute claimable work to completion (tests)."""

@@ -408,6 +408,30 @@ Options:
 - `buildOnDestination`: build on the host. Needs `destinationPkgs`, a nixpkgs
   that can be built there.
 
+### A deploy of nixbot does not end the running effects
+
+An effect is a child of nixbot, so a restart of nixbot kills it, and nixbot then
+records it as failed ("interrupted by a service restart"). An effect that
+deploys the machine of nixbot itself would always die that way.
+
+A configuration switch that changes nixbot thus reloads it
+(`services.nixbot.restartAfterEffects`, on by default). nixbot then starts no
+new effect, lets the running ones end, and restarts with its new configuration.
+Builds go on in the meantime. The restart interrupts them, and they resume after
+it. `systemctl reload nixbot` does the same by hand.
+
+Limits:
+
+- The switch does not wait for the new nixbot to become healthy, so it cannot
+  fail when nixbot does not start. Watch the unit for that.
+- The switch does not restart `nixbot.socket`. After a change of the listener
+  (`port`, `nginx.enable`), run `systemctl restart nixbot.socket nixbot.service`
+  when no effect runs.
+- A stop of nixbot still ends the effects: `systemctl restart nixbot`, a reboot,
+  or a switch that restarts the local PostgreSQL.
+- A nixbot from before this feature cannot wait. The switch that updates it
+  restarts it as before, one last time.
+
 ## Pushable repository checkout
 
 Effects that modify the repository (auto-updates, formatting bots) can ask

@@ -271,6 +271,28 @@ in
       };
     };
 
+    restartAfterEffects = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether a configuration switch that changes nixbot lets the running
+        effects end before nixbot restarts. A restart during the switch
+        kills them, and nixbot records them as failed. An effect that
+        deploys the host of nixbot itself always dies that way.
+
+        The switch sends a reload: nixbot starts no new effect, restarts
+        when the running ones are over, and builds in the meantime.
+        `systemctl reload nixbot` does the same by hand.
+
+        The switch does not wait for that restart, so it cannot fail when
+        the new nixbot does not become healthy. It also does not restart
+        `nixbot.socket`: after a change of {option}`port` or
+        {option}`nginx.enable`, restart `nixbot.socket` and
+        `nixbot.service` by hand. Disable the option to get the restart
+        in the switch back.
+      '';
+    };
+
     buildSystems = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ pkgs.stdenv.hostPlatform.system ];
@@ -1192,7 +1214,24 @@ in
         HOME = "/var/lib/nixbot";
       };
 
+      reloadIfChanged = cfg.restartAfterEffects;
+
       serviceConfig = {
+        # nixbot lets the running effects end, then exits. As root, for
+        # the restart below.
+        ExecReload = "+${pkgs.writeShellScript "nixbot-reload" ''
+          # SigCgt has the signals that the process handles. A nixbot from
+          # before the reload does not handle SIGHUP (bit 0) and would die
+          # on it. It gets a restart as before, one second later so that this
+          # reload job ends first.
+          caught=$(${lib.getExe pkgs.gnused} -n 's/^SigCgt:[[:space:]]*//p' "/proc/$1/status")
+          if (( 0x''${caught:-0} & 1 )); then
+            kill -HUP "$1"
+          else
+            ${config.systemd.package}/bin/systemd-run --quiet --on-active=1 \
+              ${config.systemd.package}/bin/systemctl restart nixbot.service
+          fi
+        ''} $MAINPID";
         ExecStart = "${lib.getExe' packages.nixbot "nixbot"} --config ${serviceConfig}";
         # Fail activation if the service never becomes healthy.
         # With nginx the engine only listens on the unix socket; probe
@@ -1228,7 +1267,10 @@ in
         # stop would yank the listening socket's path.
         RuntimeDirectoryPreserve = true;
         WorkingDirectory = "/var/lib/nixbot";
-        Restart = "on-failure";
+        # Also after a clean exit: that is how nixbot ends for a reload.
+        # Not a status of its own: switch-to-configuration reports a
+        # unit that waits for its restart with a non-zero status as failed.
+        Restart = "always";
         RestartSec = 5;
         # Signal only the main process on stop. The default
         # control-group mode also SIGTERMs in-flight `nix build`
