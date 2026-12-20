@@ -56,6 +56,7 @@ from .executor import (
 from .gitrepo import GitError, MergeConflictError, pr_refspec
 from .repo_config import CONFIG_FILENAMES
 from .repo_config import BranchConfig as RepoBranchConfig
+from .restart_gate import RestartGate
 from .web.logs import LogRegistry
 from .work_queue import WorkQueue
 
@@ -163,6 +164,7 @@ class Orchestrator:
     task_tokens: TaskTokens = field(default_factory=TaskTokens)
     # Second contexts attached to an in-flight build, for status fan-out.
     linked_events: dict[int, list[ChangeEvent]] = field(default_factory=dict)
+    restart_gate: RestartGate = field(default_factory=RestartGate)
     # Caps concurrent evaluations to bound memory use.
     eval_slots: asyncio.Semaphore = field(init=False)
     # Pulsed on every release_run().

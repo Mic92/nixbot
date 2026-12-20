@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import pytest
 from fastapi import FastAPI
 
 from nixbot.bootstrap import _serve, _uvicorn_configs, register_oidc_with_retry
@@ -153,3 +154,35 @@ async def test_lifespan_runs_once_with_two_listeners(tmp_path: Path) -> None:
     shutil.rmtree(sock_dir, ignore_errors=True)
     assert starts == ["x"]
     assert stops == ["x"]
+
+
+async def test_stop_lets_every_listener_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A listener that ends first must not cut the requests of the other
+    one short."""
+    ended: list[float] = []
+    cancelled: list[float] = []
+
+    class Server:
+        def __init__(self, delay: float) -> None:
+            self.delay = delay
+            self.should_exit = False
+
+        async def serve(self) -> None:
+            try:
+                while not self.should_exit:  # noqa: ASYNC110 (uvicorn's flag)
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(self.delay)
+            except asyncio.CancelledError:
+                cancelled.append(self.delay)
+                raise
+            ended.append(self.delay)
+
+    monkeypatch.setattr("nixbot.bootstrap.uvicorn.Server", Server)
+    stop = asyncio.Event()
+    delays: list[Any] = [0.0, 0.3]
+    task = asyncio.create_task(_serve(FastAPI(), delays, stop))
+    await asyncio.sleep(0.1)
+    stop.set()
+    await asyncio.wait_for(task, timeout=10)
+    assert sorted(ended) == [0.0, 0.3]
+    assert cancelled == []

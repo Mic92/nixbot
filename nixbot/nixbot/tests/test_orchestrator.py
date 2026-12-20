@@ -1221,6 +1221,47 @@ async def test_effects_run_after_default_branch_success(
     assert started is True
 
 
+async def test_restart_gate_is_held_from_the_claim_to_the_queue_items(
+    pool: asyncpg.Pool,
+    make_env: EnvFactory,
+    upstream: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop between the two loses the effects of the build: the claim
+    keeps a rerun from the discovery."""
+    add_commit(upstream, "gate")
+    fake = patch_effects(monkeypatch)
+    listing = asyncio.Event()
+    go_on = asyncio.Event()
+
+    async def list_effects(_ctx: object) -> dict[str, EffectMeta]:
+        listing.set()
+        await go_on.wait()
+        return {"deploy": EffectMeta()}
+
+    fake.list_effects = list_effects  # type: ignore[method-assign]
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), FakeExecutor()
+    )
+    event = ChangeEvent(
+        repo=project, branch="main", commit_sha=git(upstream, "rev-parse", "HEAD")
+    )
+    change = asyncio.create_task(orchestrator.handle_change_event(event))
+    await wait_started(listing, change)
+    assert await pool.fetchval(
+        "SELECT effects_started FROM builds ORDER BY id DESC LIMIT 1"
+    )
+    shut = asyncio.create_task(orchestrator.restart_gate.shut())
+    await asyncio.sleep(0.2)
+    assert not shut.done()
+
+    go_on.set()
+    build = await change
+    assert build is not None
+    await asyncio.wait_for(shut, timeout=10)
+    assert await effect_statuses(pool, build.id_) == {"deploy": "pending"}
+
+
 async def changed_rows(pool: asyncpg.Pool, build_id: int) -> dict[str, tuple]:
     rows = await pool.fetch(
         "SELECT r.name, r.status, src.build_id AS src_build"
