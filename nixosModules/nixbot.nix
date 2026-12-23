@@ -47,6 +47,9 @@ let
       eval_command = cfg.evalCommand;
       eval_writable_paths = cfg.evalWritablePaths;
       build_concurrency = cfg.buildConcurrency;
+      gated_effect_lanes = map (lane: {
+        inherit (lane) pattern concurrency;
+      }) cfg.gatedEffectLanes;
       build_store =
         if cfg.buildStore.url == null then
           null
@@ -308,6 +311,35 @@ in
       type = lib.types.nullOr lib.types.int;
       default = null;
       description = "Global cap on concurrent attribute builds. Defaults to the CPU count.";
+    };
+
+    gatedEffectLanes = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            pattern = lib.mkOption {
+              type = lib.types.str;
+              description = "Regex matching an effect check name.";
+            };
+            concurrency = lib.mkOption {
+              type = lib.types.ints.positive;
+              default = 1;
+              description = "Maximum simultaneous checks in this lane.";
+            };
+          };
+        }
+      );
+      default = [ ];
+      example = [
+        {
+          pattern = "^push[.]default[.]deploy-";
+          concurrency = 2;
+        }
+      ];
+      description = ''
+        Admission lanes for effect checks. The first matching regex wins.
+        Unmatched checks and other work are ungated.
+      '';
     };
 
     buildStore = {

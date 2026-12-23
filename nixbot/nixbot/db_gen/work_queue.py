@@ -6,12 +6,20 @@
 from __future__ import annotations
 
 __all__: collections.abc.Sequence[str] = (
+    "ClaimCandidateWorkItemRow",
     "ClaimNextWorkItemRow",
+    "EnqueueEffectItemsRow",
+    "PendingWorkCandidatesRow",
+    "QueryResults",
+    "claim_candidate_work_item",
     "claim_next_work_item",
     "cleanup_work_queue",
     "enqueue_effect_items",
     "enqueue_work_item",
+    "fail_superseded_unstarted_work",
     "finish_work_item",
+    "pending_work_candidates",
+    "release_unstarted_work",
     "retry_work_item",
     "settle_interrupted_work",
 )
@@ -21,13 +29,40 @@ import typing
 
 if typing.TYPE_CHECKING:
     import asyncpg
+    import asyncpg.cursor
     import collections.abc
+    import datetime
+
+    type QueryResultsArgsType = int | float | str | memoryview | datetime.date | datetime.time | datetime.datetime | datetime.timedelta | collections.abc.Sequence[QueryResultsArgsType] | None
 
     type ConnectionLike = asyncpg.Connection[asyncpg.Record] | asyncpg.pool.PoolConnectionProxy[asyncpg.Record]
 
 
 @dataclasses.dataclass()
+class EnqueueEffectItemsRow:
+    id_: int
+    payload: str
+
+
+@dataclasses.dataclass()
+class PendingWorkCandidatesRow:
+    id_: int
+    kind: str
+    payload: str
+    created_at: datetime.datetime
+
+
+@dataclasses.dataclass()
 class ClaimNextWorkItemRow:
+    id_: int
+    kind: str
+    dedup_key: str
+    payload: str
+    attempts: int
+
+
+@dataclasses.dataclass()
+class ClaimCandidateWorkItemRow:
     id_: int
     kind: str
     dedup_key: str
@@ -47,7 +82,7 @@ DO NOTHING
 RETURNING id
 """
 
-ENQUEUE_EFFECT_ITEMS: typing.Final[str] = """-- name: EnqueueEffectItems :exec
+ENQUEUE_EFFECT_ITEMS: typing.Final[str] = """-- name: EnqueueEffectItems :many
 INSERT INTO work_queue (kind, dedup_key, payload)
 SELECT 'effect', u.dedup_key,
        jsonb_build_object('build_id', $1::bigint,
@@ -59,6 +94,59 @@ ORDER BY u.name
 ON CONFLICT (kind, dedup_key, md5(payload::text))
 WHERE status = 'pending'
 DO NOTHING
+RETURNING id, payload
+"""
+
+PENDING_WORK_CANDIDATES: typing.Final[str] = """-- name: PendingWorkCandidates :many
+SELECT w.id, w.kind, w.payload, w.created_at
+FROM work_queue w
+WHERE w.status = 'pending'
+  AND (w.not_before IS NULL OR w.not_before <= now())
+  AND ($1::timestamptz IS NULL
+       OR (w.created_at, w.id) > ($1::timestamptz,
+                                   $2::bigint))
+  AND NOT EXISTS (
+    SELECT 1 FROM work_queue r
+    WHERE r.dedup_key = w.dedup_key
+      AND (r.status = 'running'
+           OR (r.status = 'pending'
+               AND (r.created_at, r.id) < (w.created_at, w.id)))
+  )
+  AND NOT (w.kind = 'effect' AND EXISTS (
+    SELECT 1 FROM effect_runs e
+    JOIN effect_runs d ON d.build_id = e.build_id AND d.kind = 'push'
+        AND d.name IN (SELECT jsonb_array_elements_text(e.deps))
+    WHERE e.build_id = (w.payload->>'build_id')::bigint
+      AND e.kind = 'push' AND w.payload->>'kind' = 'push'
+      AND e.name = w.payload->>'name'
+      AND d.status IN ('pending', 'running')
+  ))
+  AND NOT (
+    w.kind = 'change'
+    AND w.payload->>'pr_number' IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM projects j
+      WHERE j.forge = w.payload->>'forge'
+        AND j.forge_repo_id = w.payload->>'forge_repo_id'
+        AND j.default_branch = w.payload->>'branch'
+    )
+    AND (
+      w.created_at > now() - interval '10 seconds'
+      OR EXISTS (
+        SELECT 1 FROM work_queue b
+        WHERE b.kind = 'change'
+          AND b.status IN ('pending', 'running')
+          AND b.payload->>'forge' = w.payload->>'forge'
+          AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
+          AND (b.payload->>'head_in_base_repo')::boolean
+          AND b.payload->>'head_ref' = w.payload->>'branch'
+          -- Bounds PRs based on each other, which would wait forever.
+          AND b.created_at > now() - interval '1 hour'
+      )
+    )
+  )
+ORDER BY w.created_at, w.id
+LIMIT 32
 """
 
 CLAIM_NEXT_WORK_ITEM: typing.Final[str] = """-- name: ClaimNextWorkItem :one
@@ -66,6 +154,60 @@ UPDATE work_queue SET status = 'running', claimed_at = now()
 WHERE id = (
     SELECT id FROM work_queue w
     WHERE w.status = 'pending'
+      AND (w.not_before IS NULL OR w.not_before <= now())
+      AND NOT EXISTS (
+        SELECT 1 FROM work_queue r
+        WHERE r.dedup_key = w.dedup_key
+          AND (r.status = 'running'
+               OR (r.status = 'pending'
+                   AND (r.created_at, r.id) < (w.created_at, w.id)))
+      )
+      AND NOT (w.kind = 'effect' AND EXISTS (
+        SELECT 1 FROM effect_runs e
+        JOIN effect_runs d ON d.build_id = e.build_id AND d.kind = 'push'
+            AND d.name IN (SELECT jsonb_array_elements_text(e.deps))
+        WHERE e.build_id = (w.payload->>'build_id')::bigint
+          AND e.kind = 'push' AND w.payload->>'kind' = 'push'
+          AND e.name = w.payload->>'name'
+          AND d.status IN ('pending', 'running')
+      ))
+      AND NOT (
+        w.kind = 'change'
+        AND w.payload->>'pr_number' IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM projects j
+          WHERE j.forge = w.payload->>'forge'
+            AND j.forge_repo_id = w.payload->>'forge_repo_id'
+            AND j.default_branch = w.payload->>'branch'
+        )
+        AND (
+          w.created_at > now() - interval '10 seconds'
+          OR EXISTS (
+            SELECT 1 FROM work_queue b
+            WHERE b.kind = 'change'
+              AND b.status IN ('pending', 'running')
+              AND b.payload->>'forge' = w.payload->>'forge'
+              AND b.payload->>'forge_repo_id' = w.payload->>'forge_repo_id'
+              AND (b.payload->>'head_in_base_repo')::boolean
+              AND b.payload->>'head_ref' = w.payload->>'branch'
+              -- Bounds PRs based on each other, which would wait forever.
+              AND b.created_at > now() - interval '1 hour'
+          )
+        )
+      )
+    ORDER BY w.created_at, w.id
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+RETURNING id, kind, dedup_key, payload, attempts
+"""
+
+CLAIM_CANDIDATE_WORK_ITEM: typing.Final[str] = """-- name: ClaimCandidateWorkItem :one
+UPDATE work_queue SET status = 'running', claimed_at = now()
+WHERE id = (
+    SELECT id FROM work_queue w
+    WHERE w.status = 'pending'
+      AND w.id = $1::bigint
       AND (w.not_before IS NULL OR w.not_before <= now())
       AND NOT EXISTS (
         SELECT 1 FROM work_queue r
@@ -132,6 +274,27 @@ WHERE w.id = $3::bigint AND NOT EXISTS (
 )
 """
 
+RELEASE_UNSTARTED_WORK: typing.Final[str] = """-- name: ReleaseUnstartedWork :execrows
+UPDATE work_queue w SET status = 'pending', claimed_at = NULL
+WHERE w.id = $1::bigint AND w.status = 'running' AND NOT EXISTS (
+    SELECT 1 FROM work_queue p
+    WHERE p.kind = w.kind AND p.dedup_key = w.dedup_key
+      AND md5(p.payload::text) = md5(w.payload::text)
+      AND p.status = 'pending' AND p.id <> w.id
+)
+"""
+
+FAIL_SUPERSEDED_UNSTARTED_WORK: typing.Final[str] = """-- name: FailSupersededUnstartedWork :execrows
+UPDATE work_queue w SET status = 'failed', finished_at = now(),
+    error = 'unstarted; superseded by pending intent'
+WHERE w.id = $1::bigint AND w.status = 'running' AND EXISTS (
+    SELECT 1 FROM work_queue p
+    WHERE p.kind = w.kind AND p.dedup_key = w.dedup_key
+      AND md5(p.payload::text) = md5(w.payload::text)
+      AND p.status = 'pending' AND p.id <> w.id
+)
+"""
+
 SETTLE_INTERRUPTED_WORK: typing.Final[str] = """-- name: SettleInterruptedWork :exec
 WITH requeued AS (
     UPDATE work_queue w SET status = 'pending', claimed_at = NULL
@@ -157,6 +320,48 @@ WHERE finished_at IS NOT NULL
 """
 
 
+class QueryResults[T]:
+    __slots__ = ("_args", "_conn", "_cursor", "_decode_hook", "_iterator", "_sql")
+
+    def __init__(
+        self,
+        conn: ConnectionLike,
+        sql: str,
+        decode_hook: collections.abc.Callable[[asyncpg.Record], T],
+        *args: QueryResultsArgsType,
+    ) -> None:
+        self._conn = conn
+        self._sql = sql
+        self._decode_hook = decode_hook
+        self._args = args
+        self._cursor: asyncpg.cursor.CursorFactory[asyncpg.Record] | None = None
+        self._iterator: asyncpg.cursor.CursorIterator[asyncpg.Record] | None = None
+
+    def __aiter__(self) -> QueryResults[T]:
+        return self
+
+    def __await__(
+        self,
+    ) -> collections.abc.Generator[None, None, collections.abc.Sequence[T]]:
+        async def _wrapper() -> collections.abc.Sequence[T]:
+            result = await self._conn.fetch(self._sql, *self._args)
+            return [self._decode_hook(row) for row in result]
+
+        return _wrapper().__await__()
+
+    async def __anext__(self) -> T:
+        if self._cursor is None or self._iterator is None:
+            self._cursor = self._conn.cursor(self._sql, *self._args)
+            self._iterator = self._cursor.__aiter__()
+        try:
+            record = await self._iterator.__anext__()
+        except StopAsyncIteration:
+            self._cursor = None
+            self._iterator = None
+            raise
+        return self._decode_hook(record)
+
+
 async def enqueue_work_item(conn: ConnectionLike, *, kind: str, dedup_key: str, payload: str, delay: float) -> int | None:
     row = await conn.fetchrow(ENQUEUE_WORK_ITEM, kind, dedup_key, payload, delay)
     if row is None:
@@ -164,8 +369,18 @@ async def enqueue_work_item(conn: ConnectionLike, *, kind: str, dedup_key: str, 
     return row[0]
 
 
-async def enqueue_effect_items(conn: ConnectionLike, *, build_id: int, kind: str, names: collections.abc.Sequence[str], dedup_keys: collections.abc.Sequence[str]) -> None:
-    await conn.execute(ENQUEUE_EFFECT_ITEMS, build_id, kind, names, dedup_keys)
+def enqueue_effect_items(conn: ConnectionLike, *, build_id: int, kind: str, names: collections.abc.Sequence[str], dedup_keys: collections.abc.Sequence[str]) -> QueryResults[EnqueueEffectItemsRow]:
+    def _decode_hook(row: asyncpg.Record) -> EnqueueEffectItemsRow:
+        return EnqueueEffectItemsRow(id_=row[0], payload=row[1])
+
+    return QueryResults(conn, ENQUEUE_EFFECT_ITEMS, _decode_hook, build_id, kind, names, dedup_keys)
+
+
+def pending_work_candidates(conn: ConnectionLike, *, after_created_at: datetime.datetime | None, after_id: int) -> QueryResults[PendingWorkCandidatesRow]:
+    def _decode_hook(row: asyncpg.Record) -> PendingWorkCandidatesRow:
+        return PendingWorkCandidatesRow(id_=row[0], kind=row[1], payload=row[2], created_at=row[3])
+
+    return QueryResults(conn, PENDING_WORK_CANDIDATES, _decode_hook, after_created_at, after_id)
 
 
 async def claim_next_work_item(conn: ConnectionLike) -> ClaimNextWorkItemRow | None:
@@ -175,12 +390,29 @@ async def claim_next_work_item(conn: ConnectionLike) -> ClaimNextWorkItemRow | N
     return ClaimNextWorkItemRow(id_=row[0], kind=row[1], dedup_key=row[2], payload=row[3], attempts=row[4])
 
 
+async def claim_candidate_work_item(conn: ConnectionLike, *, candidate_id: int) -> ClaimCandidateWorkItemRow | None:
+    row = await conn.fetchrow(CLAIM_CANDIDATE_WORK_ITEM, candidate_id)
+    if row is None:
+        return None
+    return ClaimCandidateWorkItemRow(id_=row[0], kind=row[1], dedup_key=row[2], payload=row[3], attempts=row[4])
+
+
 async def finish_work_item(conn: ConnectionLike, *, id_: int, status: str, error: str | None) -> None:
     await conn.execute(FINISH_WORK_ITEM, id_, status, error)
 
 
 async def retry_work_item(conn: ConnectionLike, *, error: str, delay: float, id_: int) -> int:
     r = await conn.execute(RETRY_WORK_ITEM, error, delay, id_)
+    return int(n) if (p := r.split()) and (n := p[-1]).isdigit() else 0
+
+
+async def release_unstarted_work(conn: ConnectionLike, *, id_: int) -> int:
+    r = await conn.execute(RELEASE_UNSTARTED_WORK, id_)
+    return int(n) if (p := r.split()) and (n := p[-1]).isdigit() else 0
+
+
+async def fail_superseded_unstarted_work(conn: ConnectionLike, *, id_: int) -> int:
+    r = await conn.execute(FAIL_SUPERSEDED_UNSTARTED_WORK, id_)
     return int(n) if (p := r.split()) and (n := p[-1]).isdigit() else 0
 
 

@@ -9,11 +9,14 @@ Check names are `<kind>.<effect>`; kind is `push`, an event kind, or
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from typing import TYPE_CHECKING
 
 from nixbot_effects import EffectError
 
+from .check_flow import CheckFlow, current_check_flow
 from .db_gen import builds as builds_q
 from .db_gen import work_queue as wq
 from .effects import EffectsContext, effects_context
@@ -119,13 +122,23 @@ async def enqueue_checks(
         force_run=False,
     )
     await o.reporter.effects_started(event, build, len(names))
-    await wq.enqueue_effect_items(
+    inserted = await wq.enqueue_effect_items(
         o.pool,
         build_id=build.id_,
         kind=KIND,
         names=names,
         dedup_keys=[f"build-{build.id_}-check-{n}" for n in names],
     )
+    for row in inserted:
+        payload = json.loads(row.payload)
+        logger.info(
+            "effect check queued",
+            extra={
+                "work_id": row.id_,
+                "build_id": payload.get("build_id"),
+                "check": payload.get("name"),
+            },
+        )
 
 
 async def _check(o: Orchestrator, ctx: EffectsContext, name: str) -> None:
@@ -147,36 +160,82 @@ async def run_check_item(
     name: str,
     credentials: FetchCredentials | None,
 ) -> None:
+    flow = current_check_flow()
+    if flow is None:
+        flow = CheckFlow(
+            work_id=None,
+            build_id=build.id_,
+            check=name,
+            pattern=None,
+        )
     run_id = await builds_q.claim_effect(
         o.pool, build_id=build.id_, kind=KIND, name=name, status="running"
     )
     if run_id is None:
+        flow.outcome("skipped", reason="claim_unavailable")
         return
     success = False
-    async with o.open_effect_log(run_id) as writer:
+    outcome: str | None = None
+    try:
+        flow.stage("checkout")
+        async with o.open_effect_log(run_id) as writer:
+
+            async def write_and_count(data: bytes) -> None:
+                await writer.write(data)
+                flow.observe_output(data)
+
+            try:
+                async with o.rerun_worktree(info, build, "check", credentials) as (
+                    event,
+                    worktree_path,
+                ):
+                    ctx = build_context(o, event, worktree_path)
+                    ctx.log = write_and_count
+                    ctx.on_stage = flow.stage
+                    flow.stage("checking")
+                    await _check(o, ctx, name)
+                    success = True
+            except EffectError as e:
+                await writer.write(f"error: {e}\n".encode())
+            except Exception as e:
+                logger.exception("effect check crashed", extra=flow.fields())
+                await writer.write(f"\n{e}\n".encode())
+        outcome = "succeeded" if success else "failed"
+        error = None if success else failure_excerpt(writer.tail_lines()) or None
         try:
-            async with o.rerun_worktree(info, build, "check", credentials) as (
-                event,
-                worktree_path,
-            ):
-                ctx = build_context(o, event, worktree_path)
-                ctx.log = writer.write
-                await _check(o, ctx, name)
-                success = True
-        except EffectError as e:
-            await writer.write(f"error: {e}\n".encode())
+            await builds_q.finish_effect(
+                o.pool,
+                build_id=build.id_,
+                kind=KIND,
+                name=name,
+                status="succeeded" if success else "failed",
+                error=error,
+                log_size=writer.bytes_seen,
+                log_truncated=writer.truncated,
+            )
+        except asyncio.CancelledError as e:
+            logger.warning(
+                "effect check outcome persistence failed",
+                extra={
+                    **flow.fields(),
+                    "outcome": outcome,
+                    "error": str(e) or type(e).__name__,
+                },
+            )
+            raise
         except Exception as e:
             logger.exception(
-                "effect check crashed", extra={"build_id": build.id_, "check": name}
+                "effect check outcome persistence failed",
+                extra={
+                    **flow.fields(),
+                    "outcome": outcome,
+                    "error": str(e) or type(e).__name__,
+                },
             )
-            await writer.write(f"\n{e}\n".encode())
-    await builds_q.finish_effect(
-        o.pool,
-        build_id=build.id_,
-        kind=KIND,
-        name=name,
-        status="succeeded" if success else "failed",
-        error=None if success else failure_excerpt(writer.tail_lines()) or None,
-        log_size=writer.bytes_seen,
-        log_truncated=writer.truncated,
-    )
+            raise
+    except asyncio.CancelledError:
+        if outcome is None:
+            outcome = "cancelled"
+        raise
+    finally:
+        flow.outcome(outcome or "failed")

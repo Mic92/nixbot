@@ -52,7 +52,8 @@ Try it before pushing with `nbo effects run default.notify`, see
 - A push to the default branch runs its `onPush` effects after the build
   succeeded. Other branches and pull requests only build the effects'
   dependencies and report problems as "Effect checks", see
-  [Checks on every build](#checks-on-every-build).
+  [Checks on every build](#checks-on-every-build). You can
+  [limit simultaneous checks](#limiting-effect-checks) with admission lanes.
 - `effects_branches` and `effects_on_pull_requests` in `nixbot.toml` allow
   effects on more branches or on pull requests. nixbot reads them from the
   default branch, so a pull request cannot enable itself. See
@@ -65,6 +66,186 @@ Try it before pushing with `nbo effects run default.notify`, see
 
 A build's effects start after all its builds succeeded and run in parallel,
 unless you [order them](#ordering-effects).
+
+## Limiting effect checks
+
+The `gated_effect_lanes` JSON setting groups effect checks into admission lanes.
+Each lane has a regex pattern and a positive concurrency limit. The limit is 1
+when omitted. In JSON only, a pattern string is shorthand for a lane with that
+limit. The NixOS option requires attribute sets for every entry. An empty list
+disables gating and is the default.
+
+For example, add these lanes to the service configuration.
+
+```json
+{
+  "gated_effect_lanes": [
+    { "pattern": "^foo.*", "concurrency": 1 },
+    { "pattern": "^bar.*", "concurrency": 2 }
+  ]
+}
+```
+
+For effect-check names `foo.bar` and `foo.baz`, the first lane allows only one
+check at a time. The second lane allows checks named `bar.foo` and `bar.baz` to
+run at once. The two lanes have independent limits.
+
+The equivalent NixOS configuration uses `services.nixbot.gatedEffectLanes`.
+
+```nix
+services.nixbot.gatedEffectLanes = [
+  { pattern = "^foo.*"; }
+  { pattern = "^bar.*"; concurrency = 2; }
+];
+```
+
+Patterns match effect-check names, not effect runs. In a flake,
+`onPush.foo.outputs.effects.bar` produces the check name `push.foo.bar`. To
+group those push checks, use `^push[.]foo.*` and `^push[.]bar.*` in place of the
+illustrative patterns above.
+
+Patterns use Python regular-expression search. They are not escaped literals or
+shell globs. The `.` in `^foo.*` matches any character. Use `[.]` for a literal
+dot. Patterns need not match the whole name. Use `^` and `$` to anchor them. The
+first matching lane wins. Unmatched checks and other work are unchanged.
+
+Admission is process-local to nixbot's single work dispatcher. It is not a
+distributed limit. A hung check holds its slot. Waiting checks remain pending in
+the work queue. Effect `after` orders effects within a build. Effect `lock`
+serializes effect runs sharing a lock per project. Neither limits parallel
+effect checks.
+
+Hercules CI runs effects concurrently within a job but orders them across jobs
+of the same repository. Its agent-wide
+[`settings.concurrentTasks`](https://docs.hercules-ci.com/hercules-ci-agent/nixos-module/)
+limit covers derivation builds, evaluations and effect runs. Lanes provide a
+narrower, name-selective limit for nixbot's effect checks. They do not reproduce
+Hercules CI scheduling semantics.
+
+### Monitoring lane backlog
+
+The unauthenticated `/metrics` endpoint exposes lane gauges with the exact regex
+as the `pattern` label. Regex values are deliberately public. Scrapes share a
+15-second cache, including the process-local active counts. The `pattern` label
+escapes backslash, double quote, and newline per the Prometheus text exposition
+format and passes other characters through literally; configured regex patterns
+should use printable characters plus newline and should not contain other
+control characters. Other control characters are not escaped or rejected.
+
+Each refresh groups pending/running check work by name, even with lanes
+disabled, for the global check backlog. With lanes configured, an additional
+query checks current due-time and per-key eligibility for the ready backlog. The
+cache limits refresh frequency, not rows examined or query cost. The
+dispatcher's page budget does not bound these metrics scans. Monitor scrape
+duration and database query cost as queues grow before changing indexes or query
+strategy.
+
+- `nixbot_effect_check_lane_capacity` is the configured width.
+- `nixbot_effect_check_lane_active` counts held admission slots.
+- `nixbot_effect_check_lane_pending` counts pending check work items assigned to
+  the first matching lane. Checks blocked by due time or queue dependencies are
+  included.
+- `nixbot_effect_check_lane_oldest_pending_age_seconds` is the oldest such
+  item's age. It is zero when the lane has no pending checks.
+- `nixbot_effect_check_lane_oldest_active_age_seconds` measures the longest
+  currently executing check in this process using a monotonic clock. Reserved
+  slots whose worker has not started do not contribute an execution age.
+- `nixbot_effect_check_lane_saturated` is 1 when all slots are held and 0
+  otherwise. `nixbot_effect_check_lane_available_slots` reports free slots.
+- `nixbot_effect_check_lane_last_completed_timestamp_seconds` is the Unix time
+  of the last finished check attempt in this process. Handled failures and
+  retries count as progress. Cancellation and unstarted claims do not. It is
+  zero before any attempt finishes and resets on restart.
+
+`nixbot_effect_check_lane_ready_pending` counts currently claimable checks
+before lane admission. It excludes not-yet-due work and checks held by running
+or older pending work on the same queue key. Its companion
+`nixbot_effect_check_lane_oldest_ready_pending_age_seconds` measures backlog age
+from enqueue or the due time, whichever is later. Earlier dependency/FIFO holds
+can still contribute to this age. It is not a measurement of lane-only wait and
+is zero when no checks are ready.
+
+Rising oldest-active age while a lane is saturated identifies long-running
+checks. Ready backlog and a stale last-completion timestamp help distinguish a
+stall from normal bursts or work still held before admission. All lane gauges
+use only the `pattern` label. There are no per-result series. Treat a zero
+last-completion timestamp as no completion observed since startup, not an old
+completion. Alerts must account for this zero/reset case and startup grace time.
+
+The wait-time sum/count and per-result completion totals proposed for these
+lanes are deliberately not exported. Ready-backlog gauges replace the proposed
+wait measurements, and a last-completion timestamp replaces completion totals
+without adding result labels. Exact lane-only wait durations would need
+readiness transitions that the queue does not persist.
+
+Admission lanes also emit structured JSON log records for unbounded-cardinality
+identity and code-flow state. Service construction logs each configured lane
+entry once as configuration, including its configured pattern and concurrency;
+configured concurrency is kept in that record by design under the boundary's
+one-time-configuration allowance. That record is not a periodic lane-status
+snapshot and capacity remains in Prometheus for ongoing observation. Enqueued
+checks log `effect check queued` only for rows actually inserted into the queue,
+with work, build and check identity; duplicate enqueue attempts that insert
+nothing do not log. A check that cannot be admitted yet logs
+`effect check lane work waiting` with its identity, lane pattern, and `reason`:
+`lane_saturated` when all lane slots are held, or `claim_contended` when an
+eligible candidate could not be claimed because another claimant or lock raced
+it. The dedupe state is bounded and tracks the latest reason, and clears on
+admission or settlement. Admitted, started and finished dispatcher records carry
+work id, build id, check name and lane pattern; finish reports dispatcher
+settlement `outcome` (`completed`, `retried`, `failed`, `errored`, or
+`cancelled`) and elapsed `duration_seconds`. Shutdown release of an unstarted
+claim logs `effect check lane work released unstarted` when it returns to
+pending, `effect check lane work settled unstarted` with `settlement=superseded`
+when an identical pending intent already covers the work, and
+`effect check lane work release unchanged` when the row is no longer a matching
+running claim.
+
+The check runner emits identity-carrying flow records before a check finishes:
+`effect check stage` for checkout/checking/evaluating/building transitions,
+coalesced `effect check progress` for observed backend output (line and byte
+counts and elapsed time for that check, with the final partial chunk flushed
+before the outcome), and a terminal `effect check outcome` (`succeeded`,
+`failed`, `skipped`, or `cancelled`, with duration, and a reason for skipped).
+Backend output bytes remain in the per-effect log; the progress records
+summarize observed output so an operator can distinguish an actively progressing
+check from a stalled one while it is still running. Progress is event-driven
+from observed output and stage changes: there is no synthetic periodic
+heartbeat, so a check that goes silent after prior output is identified as
+stalled from its unchanged stage and totals plus the advancing elapsed time
+since its last record. Check outcome is separate from dispatcher settlement, and
+crash records carry the same check identity. If persisting the check result
+fails after execution, the check outcome still reports the execution result
+while a separate `effect check outcome persistence failed` error record carries
+the persistence error and the already-determined outcome. If persistence is
+cancelled, the same persistence-failure record carries the already-determined
+execution outcome and `CancelledError`; the check outcome still reports the
+execution result while dispatcher settlement records the cancellation. Aggregate
+lane gauges (capacity, active/saturated slots, pending/ready backlog, and oldest
+ages) remain in Prometheus with pattern-only labels; per-item and error logs do
+not copy those aggregate values and do not emit periodic gauge snapshots. Log
+records include unbounded-cardinality check names and identities, which
+`/metrics` never exposes.
+
+`nixbot_effect_check_configured_lanes` counts raw configured entries, including
+exact duplicates and shadowed entries. It is not a count of distinct regex
+strings. Individual pattern series follow first-match precedence.
+
+Overlapping patterns do not double-count checks. Identical repeated patterns
+report only the first lane. Unmatched backlog is reported separately by
+`nixbot_effect_check_unmatched_pending` and
+`nixbot_effect_check_unmatched_oldest_pending_age_seconds`, including when lanes
+are disabled. These metrics have no repository, project or check-name labels.
+
+`nixbot_effect_check_work_queue` and
+`nixbot_effect_check_work_queue_oldest_age_seconds` report pending and running
+check work by `status`. `nixbot_effect_checks` reports check records by
+`status`. For compatibility, `nixbot_effect_checks_oldest_running_age_seconds`
+retains its original meaning and includes pending records despite its name. Use
+`nixbot_effect_checks_oldest_active_age_seconds` and
+`nixbot_effect_checks_oldest_pending_age_seconds` for running and pending record
+ages independently. These exclude effect runs. Existing `nixbot_work_queue` and
+`nixbot_effects` series retain their combined check/run semantics.
 
 ## Running effects locally
 

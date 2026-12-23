@@ -250,6 +250,37 @@ SELECT kind, status, count(*) AS count FROM work_queue GROUP BY kind, status;
 SELECT kind, status, extract(epoch FROM now() - min(created_at))::float AS age
 FROM work_queue WHERE status IN ('pending', 'running') GROUP BY kind, status;
 
+-- name: MetricsEffectCheckWork :many
+-- Include every pending check, even if not due or held by queue dependencies.
+-- Names are used only for service-side lane matching, never metric labels.
+SELECT coalesce(payload->>'name', '')::text AS name, status,
+       count(*) AS count,
+       greatest(extract(epoch FROM now() - min(created_at)), 0)::float AS age
+FROM work_queue
+WHERE kind = 'effect' AND payload->>'kind' = 'check'
+  AND status IN ('pending', 'running')
+GROUP BY payload->>'name', status;
+
+-- name: MetricsEffectCheckReadyWork :many
+-- Ready checks exclude not-yet-due items and every per-key FIFO/running hold.
+-- The legacy claim's push-dependency and change/stack holds cannot apply to
+-- effect items with payload kind 'check'. This is a read-only diagnostic.
+SELECT coalesce(w.payload->>'name', '')::text AS name, count(*) AS count,
+       greatest(extract(epoch FROM now() - min(greatest(w.created_at,
+           coalesce(w.not_before, w.created_at)))), 0)::float AS age
+FROM work_queue w
+WHERE w.kind = 'effect' AND w.payload->>'kind' = 'check'
+  AND w.status = 'pending'
+  AND (w.not_before IS NULL OR w.not_before <= now())
+  AND NOT EXISTS (
+    SELECT 1 FROM work_queue r
+    WHERE r.dedup_key = w.dedup_key
+      AND (r.status = 'running'
+           OR (r.status = 'pending'
+               AND (r.created_at, r.id) < (w.created_at, w.id)))
+  )
+GROUP BY w.payload->>'name';
+
 -- name: MetricsBuildOldestActive :one
 SELECT coalesce(extract(epoch FROM now() - min(created_at)), 0)::float AS age
 FROM builds WHERE status IN ('pending', 'evaluating', 'building');
@@ -260,6 +291,20 @@ SELECT owner, status, count(*) AS count FROM effect_runs GROUP BY owner, status;
 -- name: MetricsEffectOldestRunning :many
 SELECT owner, extract(epoch FROM now() - min(started_at))::float AS age
 FROM effect_runs WHERE status IN ('pending', 'running') GROUP BY owner;
+
+-- name: MetricsEffectCheckCounts :many
+SELECT status, count(*) AS count FROM effect_runs WHERE kind = 'check' GROUP BY status;
+
+-- name: MetricsEffectCheckOldestRunning :one
+SELECT coalesce(extract(epoch FROM now() - min(started_at)), 0)::float AS age
+FROM effect_runs WHERE kind = 'check' AND status IN ('pending', 'running');
+
+-- name: MetricsEffectCheckAges :one
+SELECT greatest(coalesce(extract(epoch FROM now() - min(started_at)
+           FILTER (WHERE status = 'running')), 0), 0)::float AS active_age,
+       greatest(coalesce(extract(epoch FROM now() - min(started_at)
+           FILTER (WHERE status = 'pending')), 0), 0)::float AS pending_age
+FROM effect_runs WHERE kind = 'check' AND status IN ('pending', 'running');
 
 -- name: MetricsScheduleLag :one
 -- Coarse scheduler liveness: time since any schedule last fired.

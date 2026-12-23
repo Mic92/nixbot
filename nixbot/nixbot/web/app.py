@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from ..auth import AuthzConfig, SessionSigner  # noqa: TID252
     from ..forge_pr import ForgePrClient  # noqa: TID252
     from ..forge_tokens import SessionRevocations  # noqa: TID252
+    from ..service import EffectCheckLanes  # noqa: TID252
     from ..visibility import VisibilityService  # noqa: TID252
     from ..workload_identity import IdentityIssuer  # noqa: TID252
 
@@ -134,6 +135,8 @@ class WebContext:
         self.proxy_auth_header: str | None = None
         # Wired by bootstrap. Effects post PR comments through it.
         self.forge_pr: ForgePrClient | None = None
+        # Service-owned lanes are deliberately visible on unauthenticated metrics.
+        self.effect_check_lanes: EffectCheckLanes | None = None
 
     async def can_control(self, request: Request, build: dict[str, Any]) -> bool:
         """Whether the requester may restart/cancel this build (drives
@@ -933,7 +936,10 @@ def create_app(
     app.state.log_registry = registry
     app.include_router(create_log_router(ctx, registry), include_in_schema=False)
     app.include_router(create_log_api_router(ctx, registry))
-    app.include_router(create_metrics_router(pool), include_in_schema=False)
+    app.include_router(
+        create_metrics_router(pool, lanes=lambda: ctx.effect_check_lanes),
+        include_in_schema=False,
+    )
     if state_dir is not None:
         app.include_router(
             create_state_router(state_dir, task_tokens or TaskTokens()),
