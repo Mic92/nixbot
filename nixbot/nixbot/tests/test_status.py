@@ -34,6 +34,7 @@ from nixbot.status import (
     GitHubCheckRunPoster,
     GitlabStatusPoster,
     PostedStatus,
+    StatusPostError,
     StatusState,
     _build_plan,
     _check_run_output,
@@ -928,6 +929,29 @@ async def test_github_check_run_403_is_permission_error() -> None:
         await poster.post(
             "acme", "widget", "sha1", "ctx", StatusState.pending, "d", "u"
         )
+
+
+@pytest.mark.parametrize(
+    ("headers", "message", "delay"),
+    [
+        ({"Retry-After": "90"}, "", 90.0),
+        ({}, "You have exceeded a secondary rate limit.", 60.0),
+    ],
+)
+async def test_github_rate_limit_403_drives_the_queued_retry(
+    headers: dict[str, str], message: str, delay: float
+) -> None:
+    poster = _check_run_poster(
+        httpx.MockTransport(
+            lambda _r: httpx.Response(403, headers=headers, json={"message": message})
+        )
+    )
+    reporter = ForgeStatusReporter(
+        {"github": poster}, MemoryCommitStatuses(), "https://ci.test"
+    )
+    with pytest.raises(StatusPostError) as error:
+        await reporter.build_finished(EVENT, BUILD, BuildResult("succeeded", 1, []))
+    assert error.value.retry_after == delay
 
 
 async def test_gitlab_status_states() -> None:

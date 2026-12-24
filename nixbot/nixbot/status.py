@@ -63,6 +63,10 @@ logger = logging.getLogger(__name__)
 # per build forever would be a slow leak in a long-lived process.
 POSTED_GENERATIONS_MAX = 1024
 
+# GitHub asks for at least one minute when a secondary rate limit comes
+# without a Retry-After header.
+SECONDARY_RATE_LIMIT_DELAY = 60.0
+
 FAILED_STATUS_STATES = frozenset(
     {"failed", "failed_eval", "dependency_failed", "cached_failure", "cancelled"}
 )
@@ -210,8 +214,20 @@ def _check_run_output(context: str, summary: str, text: str | None) -> dict[str,
     return output
 
 
+def _rate_limit_delay(response: httpx.Response) -> float | None:
+    """Seconds to wait if a 403 is a rate limit, None if it is not."""
+    hint = retry_after_seconds(response)
+    if hint is None and "rate limit" in response.text.lower():
+        return SECONDARY_RATE_LIMIT_DELAY
+    return hint
+
+
 def _raise_for_check_run(response: httpx.Response, repo: str) -> None:
     if response.status_code == httpx.codes.FORBIDDEN:
+        delay = _rate_limit_delay(response)
+        if delay is not None:
+            msg = f"GitHub check-run post for {repo} hit a rate limit"
+            raise StatusPostError(msg, retry_after=delay)
         msg = (
             f"GitHub check-run post for {repo} returned 403; grant the "
             "GitHub App the 'Checks: read & write' permission"
