@@ -93,6 +93,15 @@ class MemoryCommitStatuses:
             and status.state is StatusState.failure
         }
 
+    async def pending_attributes(self, project_id: int, sha: str) -> frozenset[str]:
+        return frozenset(
+            context
+            for (project, head, context), status in self.rows.items()
+            if (project, head) == (project_id, sha)
+            and status.state is StatusState.pending
+            and status.attr is not None
+        )
+
 
 PROJECT = RepoInfo(
     id=1,
@@ -509,17 +518,42 @@ async def test_stale_generation_dropped() -> None:
     assert len(poster.posts) == posts_before
 
 
-async def test_cancelled_attributes_are_recorded_as_failures() -> None:
-    reporter, poster, store = make_reporter()
+async def test_cancelled_attributes_only_count_in_the_summary() -> None:
+    reporter, poster, _ = make_reporter()
+    results = [attr_result(f"a{i}", AttributeStatus.cancelled) for i in range(4)]
+    await reporter.build_finished(EVENT, BUILD, BuildResult("cancelled", 1, results))
+    [combined] = poster.posts
+    assert combined.context == "nixbot/nix-build"
+    assert combined.state == StatusState.error
+    assert combined.description == "4 cancelled"
+
+
+async def test_cancel_keeps_an_earlier_failure_until_a_rebuild() -> None:
+    reporter, poster, _ = make_reporter()
+    context = attr_status_context("github", "acme/widget", "a")
+    for status in (
+        AttributeStatus.failed,
+        AttributeStatus.cancelled,
+        AttributeStatus.succeeded,
+    ):
+        await reporter.build_finished(
+            EVENT, BUILD, BuildResult(status.value, 1, [attr_result("a", status)])
+        )
+    states = [p.state for p in poster.posts if p.context == context]
+    assert states == [StatusState.failure, StatusState.success]
+
+
+async def test_cancel_settles_a_restarted_attribute() -> None:
+    reporter, poster, _ = make_reporter()
+    context = attr_status_context("github", "acme/widget", "a")
+    await reporter.build_restarted(EVENT, BUILD, "a")
     await reporter.build_finished(
         EVENT,
         BUILD,
         BuildResult("cancelled", 1, [attr_result("a", AttributeStatus.cancelled)]),
     )
-    context = attr_status_context("github", "acme/widget", "a")
-    assert context in await store.failed(1, "sha1")
-    combined = next(p for p in poster.posts if p.context == "nixbot/nix-build")
-    assert combined.state == StatusState.error
+    states = [p.state for p in poster.posts if p.context == context]
+    assert states == [StatusState.pending, StatusState.failure]
 
 
 async def test_attribute_cancel_summary_is_not_superseded() -> None:

@@ -15,6 +15,10 @@ DO UPDATE SET state = EXCLUDED.state, attr = EXCLUDED.attr,
 SELECT context, attr FROM commit_statuses
 WHERE project_id = $1 AND sha = $2 AND state = 'failure';
 
+-- name: PendingAttributeStatuses :many
+SELECT context FROM commit_statuses
+WHERE project_id = $1 AND sha = $2 AND state = 'pending' AND attr IS NOT NULL;
+
 -- name: LatestBuildForSha :one
 SELECT id FROM builds WHERE project_id = $1 AND commit_sha = $2
 ORDER BY id DESC LIMIT 1;

@@ -10,8 +10,9 @@ appended to the description) and `nixbot/nix-build`. The prefix is
 configurable via status_context_prefix, e.g. "buildbot" to keep
 branch protection rules from a buildbot-nix deployment working.
 Per-attribute failure statuses (`nixbot/nix-build
-<forge>:<owner>/<repo>#checks.<attr>`) cover failing/cancelled
-attributes, capped by failedBuildReportLimit (default 47).
+<forge>:<owner>/<repo>#checks.<attr>`) cover failing attributes, capped
+by failedBuildReportLimit (default 47). Cancelled attributes only count
+in the summary.
 
 The last status posted per (project, sha, context) is stored in
 commit_statuses: GitHub runs are PATCHed by their stored id, and a
@@ -142,6 +143,10 @@ class CommitStatuses(Protocol):
         """Failed contexts of the commit, with their attribute."""
         ...
 
+    async def pending_attributes(self, project_id: int, sha: str) -> frozenset[str]:
+        """Attribute contexts a restart set pending."""
+        ...
+
 
 class CommitStatusStore:
     """The last status posted per (project, sha, context). Keyed by sha,
@@ -175,6 +180,13 @@ class CommitStatusStore:
     async def failed(self, project_id: int, sha: str) -> dict[str, str | None]:
         rows = await q.failed_commit_statuses(self.pool, project_id=project_id, sha=sha)
         return {row.context: row.attr for row in rows}
+
+    async def pending_attributes(self, project_id: int, sha: str) -> frozenset[str]:
+        return frozenset(
+            await q.pending_attribute_statuses(
+                self.pool, project_id=project_id, sha=sha
+            )
+        )
 
 
 # StatusState → (status, conclusion). "error" becomes cancelled so
@@ -740,6 +752,9 @@ class ForgeStatusReporter:
         """Per-attribute failure statuses and success flips over the
         whole build. Returns failed/succeeded/cancelled counts."""
         previously_failed = await self.statuses.failed(event.repo.id, event.commit_sha)
+        restarted = await self.statuses.pending_attributes(
+            event.repo.id, event.commit_sha
+        )
 
         counts = {"failed": 0, "succeeded": 0, "cancelled": 0}
         reported = 0
@@ -754,6 +769,10 @@ class ForgeStatusReporter:
             )
             was_failed = context in previously_failed
             previously_failed.pop(context, None)
+            # A push that supersedes many builds would otherwise send
+            # thousands of posts and hit GitHub's secondary rate limit.
+            if status == "cancelled" and context not in restarted:
+                continue
             if status in FAILED_STATUS_STATES:
                 result = detail.get(attr)
                 if was_failed and result is None:
