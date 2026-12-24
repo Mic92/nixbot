@@ -10,8 +10,9 @@ appended to the description) and `nixbot/nix-build`. The prefix is
 configurable via status_context_prefix, e.g. "buildbot" to keep
 branch protection rules from a buildbot-nix deployment working.
 Per-attribute failure statuses (`nixbot/nix-build
-<forge>:<owner>/<repo>#checks.<attr>`) cover failing/cancelled
-attributes, capped by failedBuildReportLimit (default 47).
+<forge>:<owner>/<repo>#checks.<attr>`) cover failing attributes, capped
+by failedBuildReportLimit (default 47). Cancelled attributes only count
+in the summary.
 
 The last status posted per (project, sha, context) is stored in
 commit_statuses: GitHub runs are PATCHed by their stored id, and a
@@ -61,6 +62,10 @@ logger = logging.getLogger(__name__)
 # Cap on remembered (build id -> posted generation) entries. One entry
 # per build forever would be a slow leak in a long-lived process.
 POSTED_GENERATIONS_MAX = 1024
+
+# GitHub asks for at least one minute when a secondary rate limit comes
+# without a Retry-After header.
+SECONDARY_RATE_LIMIT_DELAY = 60.0
 
 FAILED_STATUS_STATES = frozenset(
     {"failed", "failed_eval", "dependency_failed", "cached_failure", "cancelled"}
@@ -142,6 +147,10 @@ class CommitStatuses(Protocol):
         """Failed contexts of the commit, with their attribute."""
         ...
 
+    async def pending_attributes(self, project_id: int, sha: str) -> frozenset[str]:
+        """Attribute contexts a restart set pending."""
+        ...
+
 
 class CommitStatusStore:
     """The last status posted per (project, sha, context). Keyed by sha,
@@ -176,6 +185,13 @@ class CommitStatusStore:
         rows = await q.failed_commit_statuses(self.pool, project_id=project_id, sha=sha)
         return {row.context: row.attr for row in rows}
 
+    async def pending_attributes(self, project_id: int, sha: str) -> frozenset[str]:
+        return frozenset(
+            await q.pending_attribute_statuses(
+                self.pool, project_id=project_id, sha=sha
+            )
+        )
+
 
 # StatusState → (status, conclusion). "error" becomes cancelled so
 # dashboards separate infra problems from CI verdicts.
@@ -198,8 +214,20 @@ def _check_run_output(context: str, summary: str, text: str | None) -> dict[str,
     return output
 
 
+def _rate_limit_delay(response: httpx.Response) -> float | None:
+    """Seconds to wait if a 403 is a rate limit, None if it is not."""
+    hint = retry_after_seconds(response)
+    if hint is None and "rate limit" in response.text.lower():
+        return SECONDARY_RATE_LIMIT_DELAY
+    return hint
+
+
 def _raise_for_check_run(response: httpx.Response, repo: str) -> None:
     if response.status_code == httpx.codes.FORBIDDEN:
+        delay = _rate_limit_delay(response)
+        if delay is not None:
+            msg = f"GitHub check-run post for {repo} hit a rate limit"
+            raise StatusPostError(msg, retry_after=delay)
         msg = (
             f"GitHub check-run post for {repo} returned 403; grant the "
             "GitHub App the 'Checks: read & write' permission"
@@ -740,6 +768,9 @@ class ForgeStatusReporter:
         """Per-attribute failure statuses and success flips over the
         whole build. Returns failed/succeeded/cancelled counts."""
         previously_failed = await self.statuses.failed(event.repo.id, event.commit_sha)
+        restarted = await self.statuses.pending_attributes(
+            event.repo.id, event.commit_sha
+        )
 
         counts = {"failed": 0, "succeeded": 0, "cancelled": 0}
         reported = 0
@@ -754,6 +785,10 @@ class ForgeStatusReporter:
             )
             was_failed = context in previously_failed
             previously_failed.pop(context, None)
+            # A push that supersedes many builds would otherwise send
+            # thousands of posts and hit GitHub's secondary rate limit.
+            if status == "cancelled" and context not in restarted:
+                continue
             if status in FAILED_STATUS_STATES:
                 result = detail.get(attr)
                 if was_failed and result is None:

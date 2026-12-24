@@ -12,10 +12,12 @@ __all__: collections.abc.Sequence[str] = (
     "failed_commit_statuses",
     "get_commit_status",
     "latest_build_for_sha",
+    "pending_attribute_statuses",
     "upsert_commit_status",
 )
 
 import dataclasses
+import operator
 import typing
 
 if typing.TYPE_CHECKING:
@@ -58,6 +60,11 @@ DO UPDATE SET state = EXCLUDED.state, attr = EXCLUDED.attr,
 FAILED_COMMIT_STATUSES: typing.Final[str] = """-- name: FailedCommitStatuses :many
 SELECT context, attr FROM commit_statuses
 WHERE project_id = $1 AND sha = $2 AND state = 'failure'
+"""
+
+PENDING_ATTRIBUTE_STATUSES: typing.Final[str] = """-- name: PendingAttributeStatuses :many
+SELECT context FROM commit_statuses
+WHERE project_id = $1 AND sha = $2 AND state = 'pending' AND attr IS NOT NULL
 """
 
 LATEST_BUILD_FOR_SHA: typing.Final[str] = """-- name: LatestBuildForSha :one
@@ -124,6 +131,10 @@ def failed_commit_statuses(conn: ConnectionLike, *, project_id: int, sha: str) -
         return FailedCommitStatusesRow(context=row[0], attr=row[1])
 
     return QueryResults(conn, FAILED_COMMIT_STATUSES, _decode_hook, project_id, sha)
+
+
+def pending_attribute_statuses(conn: ConnectionLike, *, project_id: int, sha: str) -> QueryResults[str]:
+    return QueryResults(conn, PENDING_ATTRIBUTE_STATUSES, operator.itemgetter(0), project_id, sha)
 
 
 async def latest_build_for_sha(conn: ConnectionLike, *, project_id: int, commit_sha: str) -> int | None:
