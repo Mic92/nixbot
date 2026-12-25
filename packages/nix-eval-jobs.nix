@@ -63,7 +63,12 @@ let
       ]
     );
 
-  nixComponents = patchIfNeeded nixComponents_2_35;
+  # each nix-eval-jobs release compiles only against the Nix minor of its name
+  nixComponents =
+    if pkgs.lib.versionAtLeast pkgs.nix-eval-jobs.version "2.36" then
+      pkgs.nixVersions.nixComponents_2_36
+    else
+      patchIfNeeded nixComponents_2_35;
 
   # memory budget scheduler, per-attribute warnings and stats
   pinnedVersion = "2.35.3";
@@ -87,7 +92,6 @@ let
     );
 in
 (pkgs.nix-eval-jobs.override {
-  # nix-eval-jobs 2.35.x requires Nix >= 2.35 (tryEnterPrivateMountNamespace)
   inherit nixComponents;
 }).overrideAttrs
   (
