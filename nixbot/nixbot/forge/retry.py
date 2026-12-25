@@ -6,6 +6,11 @@ Network errors and transient 5xx are retried with exponential backoff;
 a Retry-After hint is always honored. Waits are capped by a cumulative
 budget: longer rate-limit hints are handed back to the caller so the
 durable status-poster path can pace them instead of blocking here.
+
+A POST is not repeated when the forge may already have acted on it, i.e.
+after a read timeout, a dropped connection or a 5xx without a hint: the
+forge would then store a second comment or check run. A caller whose POST
+is harmless to repeat passes ``extensions=REPEATABLE``.
 """
 
 from __future__ import annotations
@@ -19,6 +24,11 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 _RETRYABLE_STATUS = frozenset(range(500, 600))
+
+# Raised before any byte of the request was sent.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+REPEATABLE = {"nixbot_repeatable": True}
 
 
 def retry_after_seconds(response: httpx.Response) -> float | None:
@@ -60,23 +70,30 @@ class RetryTransport(httpx.AsyncBaseTransport):
         self._max_cumulative_delay = max_cumulative_delay
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        repeatable = request.method != "POST" or request.extensions.get(
+            "nixbot_repeatable", False
+        )
         slept = 0.0
         attempt = 0
         while True:
             backoff = self._base_delay * 2**attempt
             try:
                 response = await self._wrapped.handle_async_request(request)
-            except httpx.TransportError:
+            except httpx.TransportError as exc:
                 delay = backoff
+                if not (repeatable or isinstance(exc, _NOT_SENT)):
+                    raise
                 if slept + delay > self._max_cumulative_delay:
                     raise
             else:
                 # A Retry-After hint (on 429 or 503) always wins over the
                 # backoff schedule. Otherwise retry only transient 5xx.
-                hint = retry_after_seconds(response)
+                # A success also carries X-RateLimit-Remaining: 0 when it
+                # used up the quota, and must not be sent again.
+                hint = retry_after_seconds(response) if response.is_error else None
                 delay = max(backoff, hint or 0.0)
-                retryable = (
-                    hint is not None or response.status_code in _RETRYABLE_STATUS
+                retryable = hint is not None or (
+                    repeatable and response.status_code in _RETRYABLE_STATUS
                 )
                 if not retryable or slept + delay > self._max_cumulative_delay:
                     return response
