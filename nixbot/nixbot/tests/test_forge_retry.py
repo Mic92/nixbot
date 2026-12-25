@@ -5,10 +5,12 @@ ones and rate limits are passed straight through."""
 
 from __future__ import annotations
 
+import time
+
 import httpx
 import pytest
 
-from nixbot.forge.retry import RetryTransport
+from nixbot.forge.retry import REPEATABLE, RetryTransport
 
 
 def _client(handler: httpx.MockTransport) -> httpx.AsyncClient:
@@ -124,3 +126,94 @@ async def test_reraises_when_network_errors_exhaust_budget() -> None:
     async with httpx.AsyncClient(transport=transport) as http:
         with pytest.raises(httpx.ConnectError):
             await http.get("https://forge/x")
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("dropped"), 502],
+    ids=["read timeout", "dropped connection", "502"],
+)
+async def test_does_not_repeat_a_post_the_forge_may_have_handled(
+    outcome: httpx.TransportError | int,
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if isinstance(outcome, int):
+            return httpx.Response(outcome)
+        raise outcome
+
+    async with _client(httpx.MockTransport(handler)) as http:
+        if isinstance(outcome, int):
+            response = await http.post("https://forge/comments", json={"body": "x"})
+            assert response.status_code == outcome
+        else:
+            with pytest.raises(type(outcome)):
+                await http.post("https://forge/comments", json={"body": "x"})
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ConnectTimeout("slow"),
+        httpx.Response(429, headers={"Retry-After": "0"}),
+        httpx.Response(503, headers={"Retry-After": "0"}),
+    ],
+    ids=["refused", "connect timeout", "429", "503"],
+)
+async def test_retries_a_post_the_forge_has_not_handled(
+    outcome: httpx.TransportError | httpx.Response,
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return httpx.Response(201)
+        if isinstance(outcome, httpx.Response):
+            return outcome
+        raise outcome
+
+    async with _client(httpx.MockTransport(handler)) as http:
+        response = await http.post("https://forge/comments", json={"body": "x"})
+    assert response.status_code == 201
+    assert calls == 2
+
+
+async def test_retries_a_repeatable_post() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(201 if calls > 1 else 502)
+
+    async with _client(httpx.MockTransport(handler)) as http:
+        response = await http.post("https://forge/token", extensions=REPEATABLE)
+    assert response.status_code == 201
+    assert calls == 2
+
+
+async def test_a_success_that_used_up_the_quota_is_not_repeated() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            201,
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(time.time())),
+            },
+        )
+
+    async with _client(httpx.MockTransport(handler)) as http:
+        response = await http.post("https://forge/comments", json={"body": "x"})
+    assert response.status_code == 201
+    assert calls == 1

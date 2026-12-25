@@ -22,7 +22,7 @@ import httpx
 from nixbot.gitrepo import FetchCredentials, netrc_file
 
 from .base import DiscoveredRepo, ForgeError, paginate_link, paginate_link_pages
-from .retry import make_client
+from .retry import REPEATABLE, make_client
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -142,6 +142,7 @@ class GitHubAppClient:
             f"{self.api_url}/app/installations/{installation_id}/access_tokens",
             headers={"Authorization": f"Bearer {await self._app_jwt()}"},
             json={"repositories": list(repositories)} if repositories else None,
+            extensions=REPEATABLE,
         )
         if response.status_code >= 400:  # noqa: PLR2004
             msg = f"failed to mint installation token: {response.status_code} {response.text}"
