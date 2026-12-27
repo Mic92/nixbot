@@ -23,7 +23,7 @@ from nixbot.build_scheduler import (
     DrvFailure,
 )
 from nixbot.db_gen.models import Build as BuildRecord
-from nixbot.events import BuildResult, ChangeEvent, EvalReport, RepoInfo
+from nixbot.events import BuildResult, ChangeEvent, EvalReport, Hold, RepoInfo
 from nixbot.forge import GitlabClient
 from nixbot.models import NixEvalJobError
 from nixbot.status import (
@@ -131,6 +131,7 @@ BUILD = BuildRecord(
     eval_duration_ms=None,
     actor=None,
     merged_pr_number=None,
+    hold=None,
 )
 
 
@@ -923,25 +924,41 @@ async def test_gitlab_status_states() -> None:
     assert len(posted[0]["description"]) == 255
 
 
-async def test_eval_after_gate_creates_a_new_check_run() -> None:
-    """GitHub keeps showing a PATCHed action_required run, so the eval
-    after a gate needs a new run, even when the commit had one before."""
+async def test_build_after_gate_creates_a_new_check_run() -> None:
+    """GitHub keeps showing a PATCHed action_required run, so the build
+    after a gate needs a new run."""
     calls: list[tuple[str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append((request.method, json.loads(request.content).get("conclusion")))
+        body = json.loads(request.content)
+        if body["name"] == "nixbot/nix-build":
+            calls.append((request.method, body.get("conclusion")))
+            external_ids.append(body["external_id"])
         return httpx.Response(201, json={"id": len(calls)})
 
+    external_ids: list[str] = []
     poster = GitHubCheckRunPoster(
         cast("GitHubAppClient", _StubGitHub(httpx.MockTransport(handler)))
     )
     reporter = ForgeStatusReporter(
         {"github": poster}, MemoryCommitStatuses(), "https://ci.test"
     )
-    await reporter.build_started(EVENT, BUILD)
-    await reporter.approval_required(PROJECT, "sha1", 7)
-    await reporter.build_started(EVENT, BUILD)
-    assert calls == [("POST", None), ("POST", "action_required"), ("POST", None)]
+    held = replace(EVENT, pr_number=7, hold=Hold.APPROVAL)
+    await reporter.eval_finished(held, BUILD, EvalReport(success=True))
+    await reporter.build_finished(held, BUILD, BuildResult("held", 0, []))
+    await reporter.eval_finished(EVENT, BUILD, EvalReport(success=True))
+    assert calls == [("POST", "action_required"), ("POST", None)]
+    assert external_ids == ["approve-pr-7", "10"]
+
+
+async def test_draft_leaves_the_build_pending() -> None:
+    """Success, neutral or skipped would let a required check pass."""
+    reporter, poster, _statuses = make_reporter()
+    draft = replace(EVENT, pr_number=7, hold=Hold.DRAFT)
+    await reporter.build_finished(draft, BUILD, BuildResult("held", 0, []))
+    assert [(p.context, p.state) for p in poster.posts] == [
+        ("nixbot/nix-build", StatusState.pending)
+    ]
 
 
 async def test_failure_of_an_attribute_no_longer_built_is_resolved() -> None:

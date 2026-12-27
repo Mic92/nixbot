@@ -6,6 +6,7 @@ and the project store incl. one-shot legacy topic import."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import asyncpg
+
+    from nixbot.webhooks import ChangeRequest
 
 
 def repo(owner: str, name: str, topics: tuple[str, ...] = ()) -> DiscoveredRepo:
@@ -736,6 +739,29 @@ async def test_reconcile_unbuilt_heads(pool: asyncpg.Pool) -> None:
     events.clear()
     submitted = await reconcile_repo(pool, project, heads, Sink())
     assert submitted == 0  # main head cancelled, PRs skipped
+
+
+async def test_reconcile_releases_a_draft_that_became_ready(pool: asyncpg.Pool) -> None:
+    """The event was lost while the service was down."""
+    project_id = await insert_project(pool, "drafts", forge_repo_id="drafts")
+    build_id = await insert_build(
+        pool, project_id, commit_sha="head", pr_number=5, status="held"
+    )
+    await pool.execute("UPDATE builds SET hold = 'draft' WHERE id = $1", build_id)
+    project = await RepoStore(pool).by_id(project_id)
+    assert project is not None
+    events: list[ChangeRequest] = []
+
+    class Sink:
+        async def submit(self, event: ChangeRequest) -> None:
+            events.append(event)
+
+    head = RemoteHead(branch="main", commit_sha="head", pr_number=5, draft=True)
+    await reconcile_repo(pool, project, [head], Sink())  # type: ignore[arg-type]
+    assert events == []
+    ready = dataclasses.replace(head, draft=False)
+    await reconcile_repo(pool, project, [ready], Sink())  # type: ignore[arg-type]
+    assert [(e.pr_number, e.draft) for e in events] == [(5, False)]
 
 
 async def test_gitea_watermark_stops_pagination(pool: asyncpg.Pool) -> None:

@@ -20,6 +20,7 @@ from .api import ApiError, NixbotClient, RepoRef
 from .config import Settings, config_path
 from .term import (
     FAILED_STATUSES,
+    GOOD_STATUSES,
     RUNNING_STATUSES,
     STATUS_LABELS,
     bold,
@@ -283,7 +284,7 @@ def cmd_build_watch(client: NixbotClient, args: argparse.Namespace) -> int:
         watcher = TtyWatch(client, repo, number, sys.stdout)
         status = watcher.run()
         print_failures(client, repo, number, status, watcher.finished)
-        return EXIT_BUILD_FAILED if status in FAILED_STATUSES else EXIT_OK
+        return EXIT_OK if status in GOOD_STATUSES else EXIT_BUILD_FAILED
     return watch_build(client, repo, number)
 
 
@@ -323,7 +324,7 @@ def watch_build(client: NixbotClient, repo: RepoRef, number: int) -> int:
             events = None
 
     print_failures(client, repo, number, build["status"], finished)
-    return EXIT_BUILD_FAILED if build["status"] in FAILED_STATUSES else EXIT_OK
+    return EXIT_OK if build["status"] in GOOD_STATUSES else EXIT_BUILD_FAILED
 
 
 def watch_attrs(

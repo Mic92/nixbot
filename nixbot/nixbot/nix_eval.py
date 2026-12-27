@@ -8,7 +8,8 @@ and sizes workers/memory dynamically (memory.py).
 The evaluator runs inside a bubblewrap sandbox as defense in depth:
 only the worktree, the nix store, the gc-roots dir, the nix daemon
 socket, and an optional per-build repo-scoped credential file are
-mounted — never $CREDENTIALS_DIRECTORY. Network stays available for
+mounted — never $CREDENTIALS_DIRECTORY. A pull request that waits for
+approval gets less, see EvalSettings.untrusted. Network stays available for
 flake input fetching. The process is launched in a transient systemd
 scope with a cgroup memory limit. Eval OOM is a permanent failure.
 A semaphore caps concurrent evaluations (default 1).
@@ -107,6 +108,12 @@ class EvalSettings:
     build_store_url: str | None = None
     build_store_token_file: Path | None = None
     build_store_credential_env: str = "NIX_GRPC_TOKEN_FILE"
+    # Nobody vouched for this tree. Evaluating it must not run its code:
+    # no IFD, and no nixConfig, which could turn IFD on again. It must not
+    # read what other repositories left behind either: an empty tmpfs
+    # stands in for each of extra_rw_paths, and the store's database,
+    # which lists every path, is not mounted.
+    untrusted: bool = False
 
     @property
     def memory_limit_mib(self) -> int:
@@ -200,7 +207,7 @@ def build_eval_command(
         str(settings.max_memory_size_mib),
         "--option",
         "accept-flake-config",
-        "true",
+        "false" if settings.untrusted else "true",
         "--gc-roots-dir",
         str(settings.gc_roots_dir),
         "--force-recurse",
@@ -208,6 +215,11 @@ def build_eval_command(
         *(["--eval-store", "daemon"] if settings.build_store_url else []),
         *select_args,
         *settings.extra_args,
+        *(
+            ["--option", "allow-import-from-derivation", "false"]
+            if settings.untrusted
+            else []
+        ),
         *(["--show-trace"] if settings.show_trace else []),
         "--flake",
         flake,
@@ -255,9 +267,11 @@ def build_sandbox_command(worktree_path: Path, settings: EvalSettings) -> list[s
             "--ro-bind",
             "/nix/store",
             "/nix/store",
-            "--ro-bind",
-            "/nix/var/nix/db",
-            "/nix/var/nix/db",
+            *(
+                []
+                if settings.untrusted
+                else ["--ro-bind", "/nix/var/nix/db", "/nix/var/nix/db"]
+            ),
             "--ro-bind",
             str(settings.nix_daemon_socket),
             str(settings.nix_daemon_socket),
@@ -289,7 +303,11 @@ def build_sandbox_command(worktree_path: Path, settings: EvalSettings) -> list[s
             token,
         ]
     for path in settings.extra_rw_paths:
-        cmd += ["--bind", str(path), str(path)]
+        cmd += (
+            ["--tmpfs", str(path)]
+            if settings.untrusted
+            else ["--bind", str(path), str(path)]
+        )
     cmd += [
         "--bind",
         str(settings.gc_roots_dir),

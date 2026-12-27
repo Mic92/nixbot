@@ -448,8 +448,9 @@ in
 
     prApproval = {
       enable = lib.mkEnableOption ''
-        holding GitHub pull requests from outside contributors until a
-        maintainer approves CI for them (check-run button or web UI).
+        evaluating GitHub pull requests from outside contributors without
+        building them until a maintainer approves CI (check-run button or
+        web UI).
         Repositories opt out with `require_approval = false` in
         nixbot.toml. See docs/GITHUB.md
       '';

@@ -8,6 +8,7 @@ build pipeline.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -32,6 +33,13 @@ class RepoInfo:
     default_branch: str
 
 
+class Hold(StrEnum):
+    """Why a pull request is evaluated but not built."""
+
+    APPROVAL = "approval"
+    DRAFT = "draft"
+
+
 @dataclass(frozen=True)
 class ChangeEvent:
     """A push or pull-request event from a forge or poller."""
@@ -53,6 +61,9 @@ class ChangeEvent:
     # Tag pushes: the tag, also held in `branch`. Its onPush effects run
     # as a delivery of their own, see deliver.py.
     tag: str | None = None
+    # Evaluate only. Also stored on the build: a restart or crash
+    # recovery must not build what the event was not allowed to.
+    hold: Hold | None = None
 
 
 def event_for_build(repo: RepoInfo, build: BuildRecord) -> ChangeEvent:
@@ -64,6 +75,7 @@ def event_for_build(repo: RepoInfo, build: BuildRecord) -> ChangeEvent:
         commit_sha=build.commit_sha,
         pr_number=build.pr_number,
         actor=build.actor,
+        hold=Hold(build.hold) if build.hold is not None else None,
     )
 
 

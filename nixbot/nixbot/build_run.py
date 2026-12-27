@@ -28,12 +28,12 @@ from .build_scheduler import (
 from .db import BuildStatus
 from .db_gen import builds as q
 from .db_gen import maintenance as mq
-from .events import BuildResult, EvalReport
+from .events import BuildResult, EvalReport, Hold
 from .executor import LogWriter, failure_excerpt
 from .flake_prefetch import PrefetchError, prefetch_flake_inputs
 from .live_warnings import LiveWarningAggregator
 from .memory import calculate_eval_workers
-from .models import CacheStatus, NixEvalJobSuccess
+from .models import CacheStatus, NixEvalJobError, NixEvalJobSuccess
 from .nix_eval import EvalError, EvalResult, EvalSettings
 from .post_build import build_props, run_post_build_steps
 from .repo_config import BranchConfig
@@ -56,6 +56,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 LIVE_WARNINGS_FLUSH_INTERVAL = 2.0
+
+# An endless evaluation blocks an eval slot, and anyone can open a PR.
+# Approval evaluates again with the configured limit.
+UNTRUSTED_EVAL_TIMEOUT = 10 * 60
 
 
 @dataclasses.dataclass
@@ -101,6 +105,8 @@ async def commit_eval_result(
     build_id: int,
     jobs: Sequence[NixEvalJob],
     duration_ms: int | None = None,
+    *,
+    completed: bool = True,
 ) -> None:
     """Publish a completed eval: the only operation that may shrink
     the attribute set. duration_ms is None when the jobs were not
@@ -110,6 +116,7 @@ async def commit_eval_result(
         pool,
         build_id=build_id,
         eval_duration_ms=duration_ms,
+        completed=completed,
         **dataclasses.asdict(cols),
     )
 
@@ -172,11 +179,19 @@ async def run_build(
         # result must not be overwritten with a failure.
         current = await q.get_build(o.pool, id_=build.id_)
         if current is None or current.status not in BuildStatus.TERMINAL:
-            await _settle_aborted(o, event, build, BuildStatus.FAILED, error=str(e))
+            await _settle_aborted(
+                o, event, build, failed_status(event.hold), error=str(e)
+            )
     finally:
         # Eval gc-roots only need to outlive the build. Without
         # cleanup the nix store grows unboundedly.
         shutil.rmtree(o.gcroots_dir(build), ignore_errors=True)
+
+
+def failed_status(hold: Hold | None) -> str:
+    """An untrusted evaluation can fail for its restrictions alone. FAILED
+    would be reused as the verdict once the PR is approved."""
+    return BuildStatus.HELD if hold == Hold.APPROVAL else BuildStatus.FAILED
 
 
 def _eval_settings(
@@ -201,14 +216,21 @@ def _eval_settings(
     # netrc. An instance-wide token (Gitea/GitLab) would let a
     # malicious PR read any private repo on the forge. Only
     # repo-scoped tokens (GitHub) reach PR evals.
+    untrusted = event.hold == Hold.APPROVAL
     netrc_file = None
-    if credentials is not None and (event.pr_number is None or credentials.repo_scoped):
+    if (
+        credentials is not None
+        and not untrusted
+        and (event.pr_number is None or credentials.repo_scoped)
+    ):
         netrc_file = credentials.netrc_file
     return EvalSettings(
         gc_roots_dir=o.gcroots_dir(build),
         command=o.config.eval_command,
         extra_rw_paths=o.config.eval_writable_paths,
-        timeout=o.config.eval_timeout,
+        timeout=min(o.config.eval_timeout, UNTRUSTED_EVAL_TIMEOUT)
+        if untrusted
+        else o.config.eval_timeout,
         worker_count=worker_count,
         max_memory_size_mib=eval_max_memory,
         cgroup_limit_mib=worker_config.cgroup_limit_mib,
@@ -219,7 +241,23 @@ def _eval_settings(
         extra_ro_paths=[o.repos.clone_path(event.repo.key)],
         eval_systems=o.config.eval_systems,
         legacy_attr_prefix=o.config.legacy_attr_prefix,
+        untrusted=untrusted,
     )
+
+
+def _split_errors(
+    hold: Hold, jobs: Sequence[NixEvalJob]
+) -> tuple[list[NixEvalJobError], list[NixEvalJobError]]:
+    """The attributes that do not evaluate, and those that only lack the
+    import-from-derivation they were denied."""
+    failed: dict[str, NixEvalJobError] = {}
+    denied: dict[str, NixEvalJobError] = {}
+    for job in jobs:
+        if isinstance(job, NixEvalJobError):
+            needs_ifd = "allow-import-from-derivation" in job.error
+            group = denied if hold == Hold.APPROVAL and needs_ifd else failed
+            group[job.attr] = job
+    return list(failed.values()), list(denied.values())
 
 
 async def _settle_aborted(
@@ -270,14 +308,32 @@ async def _record_eval_success(
         for job in result.jobs
         if isinstance(job, NixEvalJobSuccess) and job.system in o.config.build_systems
     ]
-    await commit_eval_result(o.pool, build.id_, buildable, result.duration_ms)
+    await commit_eval_result(
+        o.pool,
+        build.id_,
+        buildable,
+        result.duration_ms,
+        # What an approved run resumes from or reuses must not lack the
+        # attributes that the restrictions denied.
+        completed=event.hold != Hold.APPROVAL,
+    )
+    warnings = [str(g["message"]) for g in live_warnings.snapshot()]
+    errors: list[NixEvalJobError] = []
+    if event.hold is not None:
+        # No build will fail for these, so nix-eval has to.
+        errors, denied = _split_errors(event.hold, result.jobs)
+        warnings += [
+            f"{job.attr} needs import-from-derivation, which waits for the approval"
+            for job in denied
+        ]
     await o.reporter.eval_finished(
         event,
         build,
         EvalReport(
-            success=True,
-            warnings=[str(g["message"]) for g in live_warnings.snapshot()],
+            success=not errors,
+            warnings=warnings,
             jobs=buildable,
+            error="\n\n".join(f"{job.attr}: {job.error}" for job in errors) or None,
             duration_ms=result.duration_ms,
         ),
     )
@@ -363,8 +419,10 @@ async def _evaluate(  # noqa: PLR0913
     branch_config = BranchConfig.load(worktree_path)
     async with o.eval_slots:
         await db.set_build_status(o.pool, build.id_, BuildStatus.EVALUATING)
-        await _prefetch_inputs(o, build, worktree_path, branch_config, credentials)
         settings = _eval_settings(o, event, build, credentials)
+        if not settings.untrusted:
+            # Runs outside the sandbox, on inputs the tree chooses.
+            await _prefetch_inputs(o, build, worktree_path, branch_config, credentials)
         async with contextlib.AsyncExitStack() as stack:
             settings = await _with_build_store(o, event, build, settings, stack)
             return await o.eval_runner.run(
@@ -385,7 +443,7 @@ async def _with_build_store(
 ) -> EvalSettings:
     """Send IFD builds to the build store, authenticated like attribute builds."""
     store = o.config.store_for(event.repo.name)
-    if store is None:
+    if store is None or settings.untrusted:
         return settings
     settings = dataclasses.replace(
         settings,
@@ -546,7 +604,12 @@ async def build_attributes(  # noqa: PLR0913
     """Schedule the attribute builds, persist their results, and
     re-aggregate the build (shared by fresh builds and reruns).
     Accepts either a complete job list or a queue fed during an
-    ongoing evaluation. Returns the aggregated build status."""
+    ongoing evaluation. Returns the aggregated build status.
+
+    Every build passes here, so a held PR stops here."""
+    if event.hold is not None:
+        errors, _ = _split_errors(event.hold, await _collect(jobs))
+        return await _finish_held(o, event, build, errors)
     cancel_event = o.cancel_events.setdefault(build.id_, asyncio.Event())
 
     async def record_early(result: AttributeResult) -> None:
@@ -621,6 +684,44 @@ async def build_attributes(  # noqa: PLR0913
         o, event, build, status, worktree_path=worktree_path, credentials=credentials
     )
     return status
+
+
+async def _collect(
+    jobs: Sequence[NixEvalJob] | asyncio.Queue[list[NixEvalJob] | None],
+) -> list[NixEvalJob]:
+    if not isinstance(jobs, asyncio.Queue):
+        return list(jobs)
+    by_attr: dict[str, NixEvalJob] = {}
+    while (batch := await jobs.get()) is not None:
+        by_attr.update((job.attr, job) for job in batch)
+    return list(by_attr.values())
+
+
+async def _finish_held(
+    o: Orchestrator,
+    event: ChangeEvent,
+    build: BuildRecord,
+    errors: Sequence[NixEvalJobError],
+) -> str:
+    """Settle a build that ends with its evaluation. Its attributes stay
+    pending: that is what they are."""
+    for job in errors:
+        await db.complete_attribute(
+            o.pool,
+            build.id_,
+            AttributeResult(
+                attr=job.attr,
+                status=AttributeStatus.failed_eval,
+                job=job,
+                error=job.error,
+            ),
+            if_unfinished=True,
+        )
+    await db.set_build_status(o.pool, build.id_, BuildStatus.HELD)
+    result = BuildResult(BuildStatus.HELD, build.status_generation, [])
+    await o.reporter.build_finished(event, build, result)
+    await o.finish_linked(build, result, eval_success=not errors)
+    return BuildStatus.HELD
 
 
 class _ReadOnlyFailedBuildCache:

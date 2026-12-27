@@ -14,7 +14,7 @@ import asyncio
 import logging
 import shutil
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
 from . import (
@@ -34,6 +34,7 @@ from .canceller import (
     has_skip_ci_marker,
 )
 from .db import BuildStatus
+from .db_gen import builds as builds_q
 from .db_gen import events as ev_q
 from .db_gen import maintenance as q
 from .deliver import TAG_KIND
@@ -43,6 +44,7 @@ from .events import (
     BuildResult,
     ChangeEvent,
     EvalReport,
+    Hold,
     NullStatusReporter,
     RepoInfo,
     StatusReporter,
@@ -56,6 +58,7 @@ from .executor import (
 from .gitrepo import GitError, MergeConflictError, pr_refspec
 from .repo_config import CONFIG_FILENAMES
 from .repo_config import BranchConfig as RepoBranchConfig
+from .sql_util import expect
 from .web.logs import LogRegistry
 from .work_queue import WorkQueue
 
@@ -315,6 +318,7 @@ class Orchestrator:
                 str(e),
                 pr_number=event.pr_number,
                 pr_author=event.pr_author,
+                hold=event.hold,
             )
             await self.reporter.eval_finished(
                 event, build, EvalReport(success=False, error=str(e))
@@ -335,6 +339,7 @@ class Orchestrator:
                 pr_number=event.pr_number,
                 pr_author=event.pr_author,
                 actor=event.actor,
+                hold=event.hold,
             )
             await self._dispatch_build(
                 event,
@@ -376,6 +381,8 @@ class Orchestrator:
         in-flight build, or run it."""
         repo = event.repo
         key = branch_key(event.branch, event.pr_number)
+        if event.hold is None:
+            build = await self._release_hold(build)
         # A branch push reusing a PR build already shed the PR identity
         # (and took over the branch field) in get_or_create_build.
         # Out-of-order delivery check: an event whose commit is an
@@ -389,10 +396,10 @@ class Orchestrator:
                 self, repo.key, event.commit_sha, running_commit
             )
 
-        if not created and build.status in (
-            BuildStatus.SUCCEEDED,
-            BuildStatus.FAILED,
-        ):
+        reusable = {BuildStatus.SUCCEEDED, BuildStatus.FAILED}
+        if event.hold is not None and build.hold in (event.hold, Hold.DRAFT):
+            reusable.add(BuildStatus.HELD)
+        if not created and build.status in reusable:
             await build_reuse.reuse_terminal_build(
                 self,
                 event,
@@ -406,7 +413,9 @@ class Orchestrator:
             return
 
         in_flight = build.id_ in self.cancel_events
-        rebuild = created or (not in_flight and build.status == BuildStatus.CANCELLED)
+        rebuild = created or (
+            not in_flight and build.status in (BuildStatus.CANCELLED, BuildStatus.HELD)
+        )
         if rebuild or in_flight:
             cancel_event = self.cancel_events.setdefault(build.id_, asyncio.Event())
         else:
@@ -437,11 +446,36 @@ class Orchestrator:
             await build_reuse.attach_linked_event(self, event, build)
             return
         try:
+            event, build = await self._take_over(event, build, created=created)
             await self.run_build(event, build, worktree_path, credentials)
         finally:
             self.canceller.complete(build.id_)
             self.release_run(build.id_)
             self.linked_events.pop(build.id_, None)
+
+    async def _release_hold(self, build: BuildRecord) -> BuildRecord:
+        """Let an event that builds have a build that is held. A run that
+        will stop after its evaluation has to end first: attaching to it
+        would never build. One that starts after the update sees it."""
+        if build.hold is None:
+            return build
+        await builds_q.set_build_hold(self.pool, id_=build.id_, hold=None)
+        await self.wait_idle(build.id_)
+        return expect(await builds_q.get_build(self.pool, id_=build.id_))
+
+    async def _take_over(
+        self, event: ChangeEvent, build: BuildRecord, *, created: bool
+    ) -> tuple[ChangeEvent, BuildRecord]:
+        """Prepare a build to run for this event."""
+        if created:
+            build = expect(await builds_q.get_build(self.pool, id_=build.id_))
+            return (event if build.hold else replace(event, hold=None)), build
+        if build.status == BuildStatus.HELD:
+            # The held run's eval failures are terminal rows.
+            await self.reset_build_for_restart(build.id_, None)
+        if build.hold != event.hold:
+            await builds_q.set_build_hold(self.pool, id_=build.id_, hold=event.hold)
+        return event, replace(build, hold=event.hold)
 
     async def run_build(
         self,
@@ -460,6 +494,8 @@ class Orchestrator:
         """Queue onEvent deliveries for a settled build. The service
         matches them against the default branch (deliver.py). A reused
         build (finished=False) already had its build_finished."""
+        if event.hold is not None:
+            return
         queue = WorkQueue(self.pool)
         subject = (
             f"pr-{event.pr_number}"

@@ -2,18 +2,19 @@
 
 GitHub only: the webhook carries `author_association`; PRs whose head
 branch is in the base repository are trusted regardless. Untrusted PRs
-get an `action_required` check run with an approve button instead of a
-build. The click arrives as `check_run.requested_action` (GitHub shows
-the button only to users with write access). The web UI offers the
-same to repo writers. Approval unlocks the PR, later pushes build.
-Repositories opt out with `require_approval = false` in nixbot.toml.
+are evaluated (see EvalSettings.untrusted) and get an `action_required`
+check run with an approve button instead of a build. The click arrives
+as `check_run.requested_action` (GitHub shows the button only to users
+with write access). The web UI offers the same to repo writers.
+Approval unlocks the PR, later pushes build. Repositories opt out with
+`require_approval = false` in nixbot.toml.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from .db_gen import approvals as q
 from .webhooks import ChangeRequest
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
     import asyncpg
 
     from .config import PrApprovalConfig
-    from .events import RepoInfo
 
 
 def untrusted(config: PrApprovalConfig, change: ChangeRequest) -> bool:
@@ -55,12 +55,3 @@ async def approve(
         pool, project_id=project_id, pr_number=pr_number, approved_by=actor
     )
     return None if pending is None else ChangeRequest(**json.loads(pending))
-
-
-class GatePoster(Protocol):
-    """Posts the gate. ForgeStatusReporter, so later builds of the
-    commit know to replace it."""
-
-    async def approval_required(
-        self, repo: RepoInfo, sha: str, pr_number: int
-    ) -> None: ...

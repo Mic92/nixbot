@@ -15,7 +15,9 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from .db_gen import events as ev_q
 from .db_gen import maintenance as q
+from .events import Hold
 from .webhooks import ChangeRequest
 
 if TYPE_CHECKING:
@@ -42,6 +44,7 @@ class RemoteHead:
     author_association: str | None = None
     head_in_base_repo: bool = False
     head_ref: str | None = None
+    draft: bool = False
 
 
 def max_pr_updated(heads: list[RemoteHead]) -> datetime | None:
@@ -114,6 +117,7 @@ async def github_heads(
             head_in_base_repo=(pull["head"].get("repo") or {}).get("id")
             == pull["base"]["repo"]["id"],
             head_ref=pull["head"]["ref"],
+            draft=bool(pull.get("draft")),
         )
         for pull in pulls
     )
@@ -152,6 +156,7 @@ async def gitea_heads(
             pr_author=f"gitea:{pull['user']['login']}",
             base_sha=f"refs/heads/{pull['base']['ref']}",
             updated_at=datetime.fromisoformat(pull["updated_at"]),
+            draft=bool(pull.get("draft")),
         )
         for pull in pulls
     )
@@ -194,6 +199,7 @@ async def gitlab_heads(
             # target branch ref instead.
             base_sha=f"refs/heads/{pull['target_branch']}",
             updated_at=datetime.fromisoformat(pull["updated_at"]),
+            draft=bool(pull.get("draft")),
         )
         for pull in pulls
     )
@@ -213,6 +219,16 @@ async def is_built(pool: asyncpg.Pool, project_id: int, commit_sha: str) -> bool
     )
 
 
+async def _left_draft(pool: asyncpg.Pool, project_id: int, head: RemoteHead) -> bool:
+    """The event that would release the draft can be lost in a downtime."""
+    if head.pr_number is None or head.draft:
+        return False
+    build = await ev_q.latest_build_for_pr(
+        pool, project_id=project_id, pr_number=head.pr_number
+    )
+    return build is not None and build.hold == Hold.DRAFT
+
+
 async def reconcile_repo(
     pool: asyncpg.Pool,
     project: RepoRecord,
@@ -230,7 +246,9 @@ async def reconcile_repo(
     for head in heads:
         if first_contact and head.pr_number is not None:
             continue
-        if await is_built(pool, project.id_, head.commit_sha):
+        if await is_built(pool, project.id_, head.commit_sha) and not (
+            await _left_draft(pool, project.id_, head)
+        ):
             continue
         logger.info(
             "reconciliation: building unbuilt head",
@@ -252,6 +270,7 @@ async def reconcile_repo(
                 author_association=head.author_association,
                 head_in_base_repo=head.head_in_base_repo,
                 head_ref=head.head_ref,
+                draft=head.draft,
             )
         )
         submitted += 1

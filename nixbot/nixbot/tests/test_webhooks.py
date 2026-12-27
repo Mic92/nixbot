@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -370,8 +371,55 @@ def test_parse_github_pr_retarget() -> None:
     assert event.base_sha == "refs/heads/release"
 
     # Title/body edits carry no changes.base and must stay ignored.
-    payload["changes"] = {"title": {"from": "old title"}}
+    payload["changes"] = {"title": {"from": "WIP: old title"}}
     assert parse_github_event("pull_request", payload) is None
+
+
+def test_parse_github_pr_draft() -> None:
+    payload: dict[str, Any] = {
+        "action": "opened",
+        "repository": {"id": 7},
+        "pull_request": {
+            "number": 12,
+            "draft": True,
+            "user": {"login": "alice"},
+            "head": {"sha": "headsha"},
+            "base": {"ref": "main", "sha": "b"},
+        },
+    }
+    event = parse_github_event("pull_request", payload)
+    assert isinstance(event, ChangeRequest)
+    assert event.draft
+
+    payload["action"] = "ready_for_review"
+    payload["pull_request"]["draft"] = False
+    ready = parse_github_event("pull_request", payload)
+    assert ready == dataclasses.replace(event, draft=False)
+
+    payload["action"] = "converted_to_draft"
+    assert parse_github_event("pull_request", payload) is None
+
+
+def test_parse_gitea_pr_left_draft() -> None:
+    payload: dict[str, Any] = {
+        "action": "edited",
+        "repository": {"id": 3},
+        "changes": {"title": {"from": "[wip] t"}},
+        "pull_request": {
+            "number": 4,
+            "draft": False,
+            "user": {"login": "bob"},
+            "head": {"sha": "h"},
+            "base": {"ref": "main", "sha": "b"},
+        },
+    }
+    event = parse_gitea_event("pull_request", payload)
+    assert isinstance(event, ChangeRequest)
+    assert not event.draft
+
+    # Renamed, but still a draft.
+    payload["pull_request"]["draft"] = True
+    assert parse_gitea_event("pull_request", payload) is None
 
 
 def test_parse_gitea_pr_retarget() -> None:
@@ -834,6 +882,21 @@ def test_parse_gitlab_events() -> None:
         },
     )
     assert metadata_update is None
+
+    # A maintainer marks it ready: builds, without the author's rights.
+    ready = parse_gitlab_event(
+        "Merge Request Hook",
+        {
+            **GITLAB_MR,
+            "user": {"username": "mallory"},
+            "changes": {"draft": {"previous": True, "current": False}},
+            "object_attributes": {
+                k: v for k, v in GITLAB_MR["object_attributes"].items() if k != "oldrev"
+            },
+        },
+    )
+    assert isinstance(ready, ChangeRequest)
+    assert ready.pr_author is None
 
     closed = parse_gitlab_event(
         "Merge Request Hook",
