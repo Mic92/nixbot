@@ -19,7 +19,11 @@ from ..fmt import format_bytes, format_duration, format_ms  # noqa: TID252
 from .logs import ansi_to_html
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from fastapi.responses import Response
+
+    from ..config import WebLinksConfig  # noqa: TID252
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -150,6 +154,41 @@ def excerpt(text: str | None, limit: int = 600) -> str:
 def repo_name(owner: str, name: str) -> str:
     """Display name: hide the synthetic pull_based owner segment."""
     return name if owner == "pull_based" else f"{owner}/{name}"
+
+
+def _web_link(
+    project: dict[str, Any],
+    links: Mapping[str, WebLinksConfig],
+    kind: str,
+    **values: str,
+) -> str | None:
+    """This repository's configured link template, filled in."""
+    name = project.get("name") or project.get("project_name")
+    entry = links.get(f"{project['forge']}/{project.get('owner')}/{name}")
+    template = getattr(entry, kind, None) if entry is not None else None
+    if template is None:
+        return None
+    for key, value in values.items():
+        template = template.replace(f"{{{key}}}", value)
+    return template
+
+
+def bind_web_links(env: Environment, links: Mapping[str, WebLinksConfig]) -> None:
+    """Point the templates' branch and commit links at `web_links`,
+    falling back to the forge's links."""
+    if not links:
+        return
+
+    def custom_commit_url(project: dict[str, Any], sha: str) -> str:
+        url = _web_link(project, links, "commit", rev=sha)
+        return commit_url(project, sha) if url is None else url
+
+    def custom_branch_url(project: dict[str, Any], branch: str) -> str:
+        url = _web_link(project, links, "branch", branch=quote(branch, safe=""))
+        return branch_url(project, branch) if url is None else url
+
+    env.globals["commit_url"] = custom_commit_url
+    env.globals["branch_url"] = custom_branch_url
 
 
 def make_env() -> Environment:

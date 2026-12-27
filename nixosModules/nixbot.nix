@@ -163,6 +163,7 @@ let
       }) cfg.uploaders;
       failed_build_report_limit = cfg.failedBuildReportLimit;
       status_context_prefix = cfg.statusContextPrefix;
+      web_links = cfg.webLinks;
       branches = cfg.branches;
       gcroots_dir = "/nix/var/nix/gcroots/per-user/nixbot";
       effects_per_repo_secrets = lib.mapAttrs' (name: _path: {
@@ -483,6 +484,41 @@ in
         clients can impersonate any user.
       '';
       example = "X-Remote-User";
+    };
+
+    webLinks = lib.mkOption {
+      default = { };
+      example = lib.literalExpression ''
+        {
+          "tangled/example.com/repo" = {
+            branch = "https://code.example.com/#/r/repo/{branch}";
+            commit = "https://code.example.com/#/c/repo/{rev}";
+          };
+        }
+      '';
+      description = ''
+        Link templates replacing a repository's branch and commit links
+        in the web UI, keyed by `<forge>/<owner>/<repo>` as in the
+        repository's nixbot URL. For a web frontend whose URLs don't
+        follow its forge's scheme. `{branch}` is the URL-quoted branch,
+        `{rev}` the commit.
+      '';
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            branch = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Branch link template; null keeps the forge's.";
+            };
+            commit = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Commit link template; null keeps the forge's.";
+            };
+          };
+        }
+      );
     };
 
     statusContextPrefix = lib.mkOption {
