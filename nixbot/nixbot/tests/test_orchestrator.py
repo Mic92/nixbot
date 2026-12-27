@@ -22,7 +22,7 @@ from nixbot.build_scheduler import (
     AttributeStatus,
     BuildOutcome,
 )
-from nixbot.config import BuildStoreConfig, Config
+from nixbot.config import BuildStoreConfig, Config, Interpolate, PostBuildStep
 from nixbot.db import BuildStatus
 from nixbot.db_gen import builds as builds_q
 from nixbot.effects import EffectMeta, EffectsContext
@@ -2834,6 +2834,40 @@ async def test_post_process_paths_are_forge_scoped(
     assert gcroot_projects == [project.key]
     assert output_calls
     assert "github" in output_calls[0]
+
+
+async def test_post_build_steps_run_on_skipped_opt_in(
+    make_env: EnvFactory, tmp_path: Path, upstream: Path
+) -> None:
+    """A skipped-as-local attribute runs only the steps that opt in."""
+
+    add_commit(upstream, "skipped-steps")
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner(
+            [mk_job("a", cache_status=CacheStatus.local, out="/nix/store/a-out")]
+        ),
+        FakeExecutor(),
+        name="skipped-steps",
+    )
+    seen = tmp_path / "seen"
+    orchestrator.config.post_build_steps = [
+        PostBuildStep(
+            name=name,
+            environment={"OUT": Interpolate("%(prop:out_path)s")},
+            command=["sh", "-c", f'echo "{name} $OUT" >> {seen}'],
+            run_on_skipped=opt_in,
+        )
+        for name, opt_in in (("release", True), ("notify", False))
+    ]
+    build = await orchestrator.handle_change_event(
+        ChangeEvent(
+            repo=project,
+            branch="main",
+            commit_sha=git(upstream, "rev-parse", "HEAD"),
+        )
+    )
+    assert build is not None
+    assert seen.read_text().splitlines() == ["release /nix/store/a-out"]
 
 
 async def test_effects_phase_error_keeps_succeeded_build(

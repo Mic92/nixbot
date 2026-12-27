@@ -156,6 +156,7 @@ let
         environment = step.environment;
         command = step.command;
         warn_only = step.warnOnly;
+        run_on_skipped = step.runOnSkipped;
       }) cfg.postBuildSteps;
       uploaders = map (u: {
         inherit (u) name environment command;
@@ -929,6 +930,19 @@ in
               type = lib.types.bool;
               default = false;
               description = "Failures only warn instead of failing the build.";
+            };
+
+            runOnSkipped = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Also run for attributes skipped because their output is
+                already in the local store, on pushes only: an output
+                built outside nixbot (a manual deploy, another branch)
+                then still reaches the step. The step must be idempotent.
+                Its output goes to the service log; a failure is logged
+                and doesn't fail the build.
+              '';
             };
           };
         }

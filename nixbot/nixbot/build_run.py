@@ -222,6 +222,42 @@ def _eval_settings(
     )
 
 
+async def _post_build_skipped(
+    o: Orchestrator,
+    event: ChangeEvent,
+    results: list[AttributeResult],
+    worktree_path: Path,
+) -> None:
+    """Steps with run_on_skipped for skipped-as-local attributes.
+
+    An output built outside nixbot (a manual deploy, another branch) is
+    skipped, yet a release or upload step still has to see it. Skipped
+    attributes have no log, so the output goes to the service log, and a
+    failure doesn't change the build's status.
+    """
+    steps = [s for s in o.config.post_build_steps if s.run_on_skipped]
+    if not steps:
+        return
+    for result in results:
+        if result.status != AttributeStatus.skipped_local or not isinstance(
+            result.job, NixEvalJobSuccess
+        ):
+            continue
+        for step in await run_post_build_steps(
+            steps, build_props(event, result.job), worktree_path
+        ):
+            logger.log(
+                logging.ERROR if step.failed else logging.INFO,
+                "post-build step for skipped attribute",
+                extra={
+                    "attr": result.attr,
+                    "step": step.name,
+                    "success": step.success,
+                    "output": step.output[-2000:],
+                },
+            )
+
+
 async def _settle_aborted(
     o: Orchestrator,
     event: ChangeEvent,
@@ -590,6 +626,9 @@ async def build_attributes(  # noqa: PLR0913
             extra={"build_id": build.id_},
         )
         post_process_error = str(e)
+
+    if event.pr_number is None:
+        await _post_build_skipped(o, event, schedule_result.results, worktree_path)
 
     status, generation = await db.aggregate_build(o.pool, build.id_)
     if post_process_error is not None:
