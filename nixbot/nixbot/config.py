@@ -364,6 +364,9 @@ class Config(BaseModel):
     # Keep the historic "default." attribute prefix (and the status
     # contexts derived from it) for deployments predating its removal.
     legacy_attr_prefix: bool = False
+    # Pass accept-flake-config to nix: the flake's nixConfig (substituters,
+    # ...) applies. Off for an evaluator that never applies it and warns.
+    accept_flake_config: bool = True
     url: str
 
     # Webhook URL may differ from the UI URL (e.g. split ingress).

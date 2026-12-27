@@ -293,6 +293,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
             log_size_limit=config.log_size_limit,
             store=config.build_store,
             issuer=identity_issuer,
+            accept_flake_config=config.accept_flake_config,
         ),
     )
     orchestrator = Orchestrator(

@@ -238,6 +238,17 @@ def test_build_nix_command(tmp_path: Path) -> None:
     assert cmd[idx + 1] == "nix-command flakes"
 
 
+def test_build_nix_command_accept_flake_config(tmp_path: Path) -> None:
+    on = build_nix_command(mk_job(), BuildSettings(log_dir=tmp_path), tmp_path / "r")
+    assert "--accept-flake-config" in on
+    off = build_nix_command(
+        mk_job(),
+        BuildSettings(log_dir=tmp_path, accept_flake_config=False),
+        tmp_path / "r",
+    )
+    assert "--accept-flake-config" not in off
+
+
 def test_build_nix_command_remote_store(tmp_path: Path) -> None:
     settings = BuildSettings(
         log_dir=tmp_path,
