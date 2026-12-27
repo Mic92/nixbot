@@ -45,7 +45,11 @@ class PrefetchError(EvalError):
 
 
 def _nix_flake_command(
-    subcommand: list[str], flake_dir: Path, branch_config: BranchConfig
+    subcommand: list[str],
+    flake_dir: Path,
+    branch_config: BranchConfig,
+    *,
+    accept_flake_config: bool = True,
 ) -> list[str]:
     return [
         "nix",
@@ -53,9 +57,7 @@ def _nix_flake_command(
         "--option",
         "extra-experimental-features",
         "nix-command flakes",
-        "--option",
-        "accept-flake-config",
-        "true",
+        *(["--option", "accept-flake-config", "true"] if accept_flake_config else []),
         "flake",
         *subcommand,
         "--no-write-lock-file",
@@ -68,15 +70,25 @@ def _nix_flake_command(
     ]
 
 
-def build_prefetch_command(flake_dir: Path, branch_config: BranchConfig) -> list[str]:
-    return _nix_flake_command(["prefetch-inputs"], flake_dir, branch_config)
+def build_prefetch_command(
+    flake_dir: Path, branch_config: BranchConfig, *, accept_flake_config: bool = True
+) -> list[str]:
+    return _nix_flake_command(
+        ["prefetch-inputs"],
+        flake_dir,
+        branch_config,
+        accept_flake_config=accept_flake_config,
+    )
 
 
 def build_input_paths_command(
-    flake_dir: Path, branch_config: BranchConfig
+    flake_dir: Path, branch_config: BranchConfig, *, accept_flake_config: bool = True
 ) -> list[str]:
     return _nix_flake_command(
-        ["archive", "--dry-run", "--json"], flake_dir, branch_config
+        ["archive", "--dry-run", "--json"],
+        flake_dir,
+        branch_config,
+        accept_flake_config=accept_flake_config,
     )
 
 
@@ -158,12 +170,14 @@ async def _register_gcroots(paths: set[str], gc_roots_dir: Path) -> None:
         await register_gcroot(gc_roots_dir, "inputs", Path(path).name, path)
 
 
-async def prefetch_flake_inputs(
+async def prefetch_flake_inputs(  # noqa: PLR0913
     worktree_path: Path,
     branch_config: BranchConfig,
     gc_roots_dir: Path,
     credentials: FetchCredentials | None = None,
     cache_dir: Path | None = None,
+    *,
+    accept_flake_config: bool = True,
 ) -> None:
     """Copy all locked flake inputs into the local store and gc-root
     them. No-op without a flake. Callers bound the runtime with
@@ -178,9 +192,20 @@ async def prefetch_flake_inputs(
             await asyncio.to_thread(cache_dir.mkdir, parents=True, exist_ok=True)
         env = _prefetch_env(credentials, home, cache_dir)
         logger.info("prefetching flake inputs", extra={"flake_dir": str(flake_dir)})
-        await _run(build_prefetch_command(flake_dir, branch_config), env, worktree_path)
+        accept = accept_flake_config
+        await _run(
+            build_prefetch_command(
+                flake_dir, branch_config, accept_flake_config=accept
+            ),
+            env,
+            worktree_path,
+        )
         stdout = await _run(
-            build_input_paths_command(flake_dir, branch_config), env, worktree_path
+            build_input_paths_command(
+                flake_dir, branch_config, accept_flake_config=accept
+            ),
+            env,
+            worktree_path,
         )
         try:
             archive = json.loads(stdout)

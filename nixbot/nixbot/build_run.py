@@ -219,6 +219,7 @@ def _eval_settings(
         extra_ro_paths=[o.repos.clone_path(event.repo.key)],
         eval_systems=o.config.eval_systems,
         legacy_attr_prefix=o.config.legacy_attr_prefix,
+        accept_flake_config=o.config.accept_flake_config,
     )
 
 
@@ -301,6 +302,7 @@ async def _prefetch_inputs(
                 o.gcroots_dir(build),
                 credentials=credentials,
                 cache_dir=o.config.state_dir / "cache" / "nix",
+                accept_flake_config=o.config.accept_flake_config,
             )
     except TimeoutError:
         msg = (

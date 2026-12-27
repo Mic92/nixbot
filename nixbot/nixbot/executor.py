@@ -361,6 +361,8 @@ class BuildSettings:
     extra_args: list[str] = field(default_factory=list)
     store: BuildStoreConfig | None = None
     issuer: IdentityIssuer | None = None
+    # See Config.accept_flake_config.
+    accept_flake_config: bool = True
 
 
 def build_installables(job: NixEvalJobSuccess) -> list[str]:
@@ -400,7 +402,7 @@ def build_nix_command(
         "--option",
         "extra-experimental-features",
         "nix-command flakes",
-        "--accept-flake-config",
+        *(["--accept-flake-config"] if settings.accept_flake_config else []),
         *settings.extra_args,
         *(
             ["--store", store.url, "--eval-store", "auto"]

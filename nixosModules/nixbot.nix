@@ -45,6 +45,7 @@ let
       eval_worker_count = cfg.evalWorkerCount;
       eval_concurrency = cfg.evalConcurrency;
       eval_command = cfg.evalCommand;
+      accept_flake_config = cfg.acceptFlakeConfig;
       eval_writable_paths = cfg.evalWritablePaths;
       build_concurrency = cfg.buildConcurrency;
       build_store =
@@ -409,6 +410,18 @@ in
       description = ''
         Evaluator argv prefix, including its own flags. It must accept
         nix-eval-jobs's flags and print its JSON lines.
+      '';
+    };
+
+    acceptFlakeConfig = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Pass `accept-flake-config` to evaluation, input prefetching and
+        builds, so a flake's `nixConfig` (extra substituters and the
+        like) applies. Turn it off when the settings live in `nix.conf`
+        anyway, or for an evaluator that never applies `nixConfig` and
+        warns about the option.
       '';
     };
 

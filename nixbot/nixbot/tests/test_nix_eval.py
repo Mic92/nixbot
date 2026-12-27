@@ -83,6 +83,20 @@ def test_eval_command(tmp_path: Path) -> None:
     assert '\\"attrPath\\": [\\"hydraJobs\\", \\"ci\\"]' in select
 
 
+def test_eval_command_accept_flake_config(tmp_path: Path) -> None:
+    def option(cmd: list[str]) -> str | None:
+        if "accept-flake-config" not in cmd:
+            return None
+        return cmd[cmd.index("accept-flake-config") + 1]
+
+    settings = EvalSettings(gc_roots_dir=tmp_path / "gcroots")
+    assert option(build_eval_command(tmp_path, BranchConfig(), settings)) == "true"
+    settings = EvalSettings(
+        gc_roots_dir=tmp_path / "gcroots", accept_flake_config=False
+    )
+    assert option(build_eval_command(tmp_path, BranchConfig(), settings)) is None
+
+
 def test_eval_command_pins_worktree_rev(tmp_path: Path) -> None:
     repo = init_upstream(tmp_path / "wt")
     settings = EvalSettings(gc_roots_dir=tmp_path / "gcroots")

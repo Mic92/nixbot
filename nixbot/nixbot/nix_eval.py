@@ -103,6 +103,8 @@ class EvalSettings:
     eval_systems: list[str] = field(default_factory=list)
     # See Config.legacy_attr_prefix.
     legacy_attr_prefix: bool = False
+    # See Config.accept_flake_config.
+    accept_flake_config: bool = True
     # IFD builds run here; evaluation stays in the local daemon.
     build_store_url: str | None = None
     build_store_token_file: Path | None = None
@@ -198,9 +200,11 @@ def build_eval_command(
         str(settings.worker_count),
         "--max-memory-size",
         str(settings.max_memory_size_mib),
-        "--option",
-        "accept-flake-config",
-        "true",
+        *(
+            ["--option", "accept-flake-config", "true"]
+            if settings.accept_flake_config
+            else []
+        ),
         "--gc-roots-dir",
         str(settings.gc_roots_dir),
         "--force-recurse",

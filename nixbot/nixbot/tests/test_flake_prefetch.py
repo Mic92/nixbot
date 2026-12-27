@@ -36,6 +36,10 @@ def test_prefetch_command(tmp_path: Path) -> None:
     assert "--reference-lock-file" not in cmd
     assert cmd[-1] == str(tmp_path)
 
+    assert "accept-flake-config" in cmd
+    off = build_prefetch_command(tmp_path, BranchConfig(), accept_flake_config=False)
+    assert "accept-flake-config" not in off
+
     cmd = build_prefetch_command(tmp_path, BranchConfig(lock_file="alt.lock"))
     assert cmd[cmd.index("--reference-lock-file") + 1] == "alt.lock"
 
