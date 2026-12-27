@@ -73,6 +73,15 @@
         </div>
       </div>
       {% if build.error %}<pre class="error">{{ build.error | excerpt(2000) | ansi }}</pre>{% endif %}
+      {% if build.status == "held" %}
+        <p class="build-meta">
+          {% if build.hold == "approval" %}
+            evaluated only · <a href="{{ repo_path(project) }}">waiting for a maintainer to approve the pull request</a>
+          {% else %}
+            evaluated only · builds start when the pull request is ready for review
+          {% endif %}
+        </p>
+      {% endif %}
       {% if build.eval_queue %}
         <p class="build-meta">
           waiting for eval slot

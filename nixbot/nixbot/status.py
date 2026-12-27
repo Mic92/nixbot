@@ -37,7 +37,9 @@ from urllib.parse import quote
 import httpx
 
 from .ansi import strip_ansi
+from .db import BuildStatus
 from .db_gen import statuses as q
+from .events import Hold
 from .fmt import format_duration
 from .forge import ForgeError
 from .forge.retry import retry_after_seconds
@@ -502,6 +504,7 @@ class ForgeStatusReporter:
         text: str | None = None,
         propagate: bool = False,
         force_new: bool = False,
+        external_id: str | None = None,
     ) -> None:
         await self._send(
             event.repo,
@@ -510,30 +513,43 @@ class ForgeStatusReporter:
             state,
             description,
             self.build_url(event, build),
-            external_id=str(build.id_),
+            external_id=external_id or str(build.id_),
             attr=attr,
             text=text,
             propagate=propagate,
             force_new=force_new,
         )
 
-    async def approval_required(self, repo: RepoInfo, sha: str, pr_number: int) -> None:
-        """The approval gate on nix-eval. The approve button's click
-        comes back as check_run.requested_action (webhooks.py)."""
-        await self._send(
-            repo,
-            sha,
-            f"{self.context_prefix}/nix-eval",
-            StatusState.action_required,
-            "Waiting for maintainer approval",
-            f"{self.base_url}/repos/{repo.forge}/{repo.name}",
-            external_id=f"{APPROVE_EXTERNAL_PREFIX}{pr_number}",
-            text=(
-                "This pull request is from an outside contributor. "
-                "A maintainer must approve CI for it."
-            ),
-            force_new=True,
-        )
+    async def _post_hold(self, event: ChangeEvent, build: BuildRecord) -> None:
+        """nix-build of a PR that was only evaluated. Neither state lets a
+        required check pass. The approve button's click comes back as
+        check_run.requested_action (webhooks.py)."""
+        context = f"{self.context_prefix}/nix-build"
+        if event.hold == Hold.APPROVAL:
+            await self._post(
+                event,
+                build,
+                context,
+                StatusState.action_required,
+                "Waiting for maintainer approval",
+                external_id=f"{APPROVE_EXTERNAL_PREFIX}{event.pr_number}",
+                text=(
+                    "This pull request is from an outside contributor. "
+                    "It was evaluated, but nothing is built until a "
+                    "maintainer approves CI for it."
+                ),
+                propagate=True,
+            )
+        else:
+            await self._post(
+                event,
+                build,
+                context,
+                StatusState.pending,
+                "Draft: builds start when it is ready for review",
+                propagate=True,
+                force_new=True,
+            )
 
     async def build_started(self, event: ChangeEvent, build: BuildRecord) -> None:
         await self._post(
@@ -562,7 +578,7 @@ class ForgeStatusReporter:
             eval_description(report.success, report.warnings, report.duration_ms),
             text=text,
         )
-        if report.success:
+        if report.success and event.hold is None:
             await self._post(
                 event,
                 build,
@@ -670,6 +686,10 @@ class ForgeStatusReporter:
         self._posted_generations.move_to_end(build.id_)
         while len(self._posted_generations) > POSTED_GENERATIONS_MAX:
             self._posted_generations.popitem(last=False)
+
+        if result.status == BuildStatus.HELD:
+            await self._post_hold(event, build)
+            return
 
         # results may be a rerun subset. attr_statuses is the whole build.
         detail = {r.attr: r for r in results}

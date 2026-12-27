@@ -12,8 +12,9 @@ deduplicated by delivery GUID. A database outage makes handlers fail
 fast with 500 so the GitHub App redelivers (Gitea and GitLab are
 backstopped by startup reconciliation).
 
-All pull requests build unless `pr_approval` gating is enabled (see
-nixbot.approval). Merge-queue branches always build.
+All pull requests are evaluated. They build unless they are a draft or
+wait for approval (see nixbot.approval). Merge-queue branches always
+build.
 """
 
 from __future__ import annotations
@@ -146,6 +147,7 @@ class ChangeRequest:
     # own context. commit_sha may be an annotated tag object until the
     # service peels it.
     tag: str | None = None
+    draft: bool = False
 
 
 def _actor(forge: str, payload: dict[str, Any]) -> str | None:
@@ -275,7 +277,19 @@ def _pr_action_builds(action: str, payload: dict[str, Any], sync_action: str) ->
     if action == "edited":
         changes = payload.get("changes") or {}
         return bool(changes.get("base") or changes.get("ref"))
-    return action in ("opened", sync_action, "reopened")
+    return action in ("opened", sync_action, "reopened", "ready_for_review")
+
+
+# Default of Gitea's and Forgejo's WORK_IN_PROGRESS_PREFIXES.
+_GITEA_DRAFT_RE = re.compile(r"(WIP:|\[WIP\])", re.IGNORECASE)
+
+
+def _gitea_left_draft(payload: dict[str, Any]) -> bool:
+    """Gitea has no event for it: its drafts are titles with a prefix."""
+    old_title = ((payload.get("changes") or {}).get("title") or {}).get("from") or ""
+    return bool(_GITEA_DRAFT_RE.match(old_title)) and not payload["pull_request"].get(
+        "draft"
+    )
 
 
 def _parse_pr_event(
@@ -304,7 +318,9 @@ def _parse_pr_event(
             pr_number=number,
             actor=_actor(forge, payload),
         )
-    if not _pr_action_builds(action, payload, sync_action):
+    if not _pr_action_builds(action, payload, sync_action) and not (
+        forge == "gitea" and action == "edited" and _gitea_left_draft(payload)
+    ):
         return None
     # No commit_message: the [skip ci] check must not run on the PR
     # title, and the payload lacks the head commit message.
@@ -327,6 +343,7 @@ def _parse_pr_event(
         author_association=pr.get("author_association"),
         head_in_base_repo=head_repo_id is not None and str(head_repo_id) == repo_id,
         head_ref=head.get("ref"),
+        draft=bool(pr.get("draft")),
     )
 
 
@@ -483,10 +500,13 @@ def _parse_gitlab_mr(repo_id: str, payload: dict[str, Any]) -> WebhookEvent | No
         )
     if action not in ("open", "update", "reopen"):
         return None
+    changes = payload.get("changes") or {}
+    head_moved = bool(attrs.get("oldrev"))
+    ready = (changes.get("draft") or {}).get("current") is False
     # Metadata-only updates (labels, title, milestone) carry no
-    # oldrev. Only head-moving updates trigger a build.
-    if action == "update" and not attrs.get("oldrev"):
-        if "labels" in (payload.get("changes") or {}):
+    # oldrev. Only head-moving updates and leaving draft trigger a build.
+    if action == "update" and not head_moved and not ready:
+        if "labels" in changes:
             return PrLabeled(
                 forge="gitlab",
                 forge_repo_id=repo_id,
@@ -502,7 +522,8 @@ def _parse_gitlab_mr(repo_id: str, payload: dict[str, Any]) -> WebhookEvent | No
     # own the change: "open" (author) and head-moving "update"
     # (pusher), never "reopen" by someone else.
     actor = (payload.get("user") or {}).get("username", "")
-    pr_author = f"gitlab:{actor}" if actor and action in ("open", "update") else None
+    owns_change = action == "open" or (action == "update" and head_moved)
+    pr_author = f"gitlab:{actor}" if actor and owns_change else None
     return ChangeRequest(
         forge="gitlab",
         forge_repo_id=repo_id,
@@ -514,6 +535,7 @@ def _parse_gitlab_mr(repo_id: str, payload: dict[str, Any]) -> WebhookEvent | No
         # fetched alongside, so merge against its ref.
         base_sha=f"refs/heads/{target_branch}" if target_branch else None,
         actor=f"gitlab:{actor}" if actor else None,
+        draft=bool(attrs.get("draft")),
     )
 
 

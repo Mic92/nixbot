@@ -33,6 +33,9 @@ async def after_build(  # noqa: PLR0913
     credentials: FetchCredentials | None,
     reused: bool = False,
 ) -> None:
+    if event.hold is not None:
+        # A held PR can reuse a build of another context.
+        return
     if status == BuildStatus.SUCCEEDED:
         if event.tag is not None:
             # Not the build's once-only onPush run, which belongs to

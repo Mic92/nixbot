@@ -126,7 +126,7 @@ WITH new_rows AS (
     AND attr != ALL(sqlc.arg(attrs)::text[])
     AND (status IN ('pending', 'building') OR drv_path IS NULL)
 )
-UPDATE builds SET eval_completed = TRUE,
+UPDATE builds SET eval_completed = sqlc.arg(completed)::boolean,
     eval_duration_ms = sqlc.narg(eval_duration_ms)::bigint
 WHERE builds.id = sqlc.arg(build_id);
 
@@ -162,7 +162,7 @@ WITH del_builds AS (
       AND finished_at < now() - make_interval(days => sqlc.arg(retention_days)::int)
       -- A restarted build keeps its old finished_at until it
       -- re-aggregates; never delete a build that is running again.
-      AND status IN ('succeeded', 'failed', 'cancelled')
+      AND status IN ('succeeded', 'failed', 'cancelled', 'held')
     RETURNING builds.id
 ), del_runs AS (
     DELETE FROM effect_runs

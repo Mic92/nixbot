@@ -26,6 +26,7 @@ STATUS_LABELS = {
     "cached_failure": "failed (cached)",
     "dependency_failed": "dependency failed",
     "failed_eval": "eval failed",
+    "held": "evaluated only (draft, or waiting for approval)",
 }
 
 MINUTE = 60

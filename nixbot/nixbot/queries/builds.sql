@@ -36,11 +36,11 @@ WITH n AS (
     RETURNING next_build_number - 1 AS number
 )
 INSERT INTO builds (project_id, number, tree_hash, commit_sha,
-                    branch, pr_number, pr_author, actor)
+                    branch, pr_number, pr_author, actor, hold)
 SELECT sqlc.arg(project_id)::bigint, n.number, sqlc.narg(tree_hash)::text,
        sqlc.arg(commit_sha)::text, sqlc.arg(branch)::text,
        sqlc.narg(pr_number)::bigint, sqlc.narg(pr_author)::text,
-       sqlc.narg(actor)::text
+       sqlc.narg(actor)::text, sqlc.narg(hold)::text
 FROM n
 RETURNING *;
 
@@ -51,12 +51,16 @@ WITH n AS (
     RETURNING next_build_number - 1 AS number
 )
 INSERT INTO builds (project_id, number, commit_sha, branch,
-                    pr_number, pr_author, status, error, finished_at)
+                    pr_number, pr_author, status, error, finished_at, hold)
 SELECT sqlc.arg(project_id)::bigint, n.number, sqlc.arg(commit_sha)::text,
        sqlc.arg(branch)::text, sqlc.narg(pr_number)::bigint,
-       sqlc.narg(pr_author)::text, 'failed', sqlc.narg(error)::text, now()
+       sqlc.narg(pr_author)::text, 'failed', sqlc.narg(error)::text, now(),
+       sqlc.narg(hold)::text
 FROM n
 RETURNING *;
+
+-- name: SetBuildHold :exec
+UPDATE builds SET hold = sqlc.narg(hold)::text WHERE id = $1;
 
 -- name: RecordAttributes :exec
 -- Streaming inserts while the eval runs. Rows only grow or refresh

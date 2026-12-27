@@ -10,7 +10,7 @@ import json
 import shutil
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from nixbot_effects import EffectError, EventEffectMeta
@@ -26,12 +26,12 @@ from nixbot.config import BuildStoreConfig, Config
 from nixbot.db import BuildStatus
 from nixbot.db_gen import builds as builds_q
 from nixbot.effects import EffectMeta, EffectsContext
-from nixbot.events import BuildResult, ChangeEvent, EvalReport, RepoInfo
+from nixbot.events import BuildResult, ChangeEvent, EvalReport, Hold, RepoInfo
 from nixbot.executor import attribute_log_path, effect_run_log_path
 from nixbot.gcroots import GcrootRegistrationError
 from nixbot.gitrepo import FetchCredentials, RepoManager
 from nixbot.memory import EvalWorkerConfig
-from nixbot.models import CacheStatus
+from nixbot.models import CacheStatus, NixEvalJobError
 from nixbot.nix_eval import EvalError, EvalResult, EvalSettings
 from nixbot.orchestrator import AttributeExecutor, EvalRunnerLike, Orchestrator
 from nixbot.recovery import fail_interrupted_effects
@@ -48,14 +48,14 @@ from .support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     import asyncpg
 
     from nixbot.db import BuildRecord
     from nixbot.executor import LogWriter
-    from nixbot.models import NixEvalJobSuccess
+    from nixbot.models import NixEvalJob, NixEvalJobSuccess
     from nixbot.workload_identity import EffectIdentity
 
 pytestmark = [
@@ -69,7 +69,7 @@ pytestmark = [
 
 @dataclass
 class FakeEvalRunner:
-    jobs: list[NixEvalJobSuccess]
+    jobs: Sequence[NixEvalJob]
     # Emitted as stderr warning lines through on_stderr_line.
     warnings: list[str] = field(default_factory=list)
     calls: int = 0
@@ -2932,3 +2932,242 @@ async def test_reuse_with_missing_output_still_post_processes(
     assert await pool.fetchval(
         "SELECT count(*) FROM work_queue WHERE kind = 'refresh-schedules'"
     )
+
+
+# --- held pull requests ---------------------------------------------------------
+
+
+def pr_event(upstream: Path, project: RepoInfo, name: str) -> ChangeEvent:
+    """A pull request whose tree becomes main's when it merges."""
+    sha = add_commit(upstream, name)
+    git(upstream, "update-ref", "refs/pull/5/head", sha)
+    return ChangeEvent(
+        repo=project,
+        branch="main",
+        commit_sha=sha,
+        pr_number=5,
+        hold=Hold.APPROVAL,
+    )
+
+
+def finished(reporter: RecordingReporter) -> list[str]:
+    return [e[2] for e in reporter.events if e[0] == "finished"]
+
+
+def evals(reporter: RecordingReporter) -> list[bool]:
+    return [e[2] for e in reporter.events if e[0] == "eval"]
+
+
+async def test_unapproved_pr_is_evaluated_not_built(
+    pool: asyncpg.Pool,
+    make_env: EnvFactory,
+    upstream: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran = patch_effects(monkeypatch).ran
+    eval_runner, executor = FakeEvalRunner([mk_job("a")]), FakeExecutor()
+    orchestrator, reporter, project = await make_env(eval_runner, executor)
+    orchestrator.config.build_store = BuildStoreConfig(url="grpc://farm:50051")
+    prefetched: list[Path] = []
+
+    async def prefetch(worktree: Path, *args: object, **kwargs: object) -> None:
+        prefetched.append(worktree)
+
+    monkeypatch.setattr(build_run_mod, "prefetch_flake_inputs", prefetch)
+    netrc = tmp_path / "netrc"
+    netrc.write_text("")
+    event = pr_event(upstream, project, "held")
+    credentials = FetchCredentials(netrc_file=netrc, repo_scoped=True)
+
+    build = await orchestrator.handle_change_event(event, credentials)
+    assert build is not None
+    assert await build_status(pool, build.id_) == BuildStatus.HELD
+    assert await attribute_statuses(pool, build.id_) == {"a": "pending"}
+    stored = await builds_q.get_build(pool, id_=build.id_)
+    assert stored is not None
+    assert not stored.eval_completed
+    assert executor.built == []
+    assert prefetched == []
+    settings = eval_runner.last_settings
+    assert settings is not None
+    assert settings.untrusted
+    assert settings.netrc_file is None
+    assert settings.build_store_url is None
+    assert settings.timeout == build_run_mod.UNTRUSTED_EVAL_TIMEOUT
+    assert await pool.fetchval("SELECT count(*) FROM work_queue") == 0
+
+    # The same tree again: the verdict stands, nothing runs.
+    await orchestrator.handle_change_event(event, credentials)
+    assert eval_runner.calls == 1
+    assert evals(reporter) == [True, True]
+    assert finished(reporter) == [BuildStatus.HELD, BuildStatus.HELD]
+
+    # Approved: evaluated again without the restrictions, then built.
+    approved = replace(event, hold=None)
+    released = await orchestrator.handle_change_event(approved, credentials)
+    assert released is not None
+    assert released.id_ == build.id_
+    assert await build_status(pool, build.id_) == BuildStatus.SUCCEEDED
+    assert executor.built == ["a"]
+    assert len(prefetched) == 1
+    assert eval_runner.last_settings is not None
+    assert not eval_runner.last_settings.untrusted
+    assert eval_runner.last_settings.netrc_file == netrc
+    assert eval_runner.last_settings.build_store_url == "grpc://farm:50051"
+    assert ran == []
+
+
+async def test_draft_is_evaluated_with_full_settings_not_built(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    broken = NixEvalJobError(error="boom", attr="bad", attr_path=["bad"])
+    eval_runner = FakeEvalRunner([mk_job("a"), broken])
+    executor = FakeExecutor()
+    orchestrator, reporter, project = await make_env(eval_runner, executor)
+    event = replace(pr_event(upstream, project, "draft"), hold=Hold.DRAFT)
+    build = await orchestrator.handle_change_event(event)
+    assert build is not None
+    assert await build_status(pool, build.id_) == BuildStatus.HELD
+    assert executor.built == []
+    assert eval_runner.last_settings is not None
+    assert not eval_runner.last_settings.untrusted
+    # nix-eval is the only check that can say so.
+    assert evals(reporter) == [False]
+    assert await attribute_statuses(pool, build.id_) == {
+        "a": "pending",
+        "bad": "failed_eval",
+    }
+
+    # Fixed by something outside the tree: the stale row must go.
+    eval_runner.jobs = [mk_job("a"), mk_job("bad")]
+    await orchestrator.handle_change_event(replace(event, hold=None))
+    assert await attribute_statuses(pool, build.id_) == {
+        "a": "succeeded",
+        "bad": "succeeded",
+    }
+
+
+async def test_denied_ifd_is_not_an_eval_failure(
+    make_env: EnvFactory, upstream: Path
+) -> None:
+    denied = NixEvalJobError(
+        error="cannot build during evaluation because the option "
+        "'allow-import-from-derivation' is disabled",
+        attr="ifd",
+        attr_path=["ifd"],
+    )
+    orchestrator, reporter, project = await make_env(
+        FakeEvalRunner([mk_job("a"), denied]), FakeExecutor()
+    )
+    event = pr_event(upstream, project, "ifd")
+    await orchestrator.handle_change_event(event)
+    await orchestrator.handle_change_event(event)
+    assert evals(reporter) == [True, True]
+    warnings = next(e[3] for e in reporter.events if e[0] == "eval")
+    assert warnings == (
+        "ifd needs import-from-derivation, which waits for the approval",
+    )
+
+
+async def test_approved_draft_is_evaluated_without_restrictions(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    eval_runner, executor = FakeEvalRunner([mk_job("a")]), FakeExecutor()
+    orchestrator, _, project = await make_env(eval_runner, executor)
+    event = pr_event(upstream, project, "approved-draft")
+    build = await orchestrator.handle_change_event(event)
+    assert build is not None
+    await orchestrator.handle_change_event(replace(event, hold=Hold.DRAFT))
+    assert eval_runner.last_settings is not None
+    assert not eval_runner.last_settings.untrusted
+    stored = await builds_q.get_build(pool, id_=build.id_)
+    assert stored is not None
+    assert (stored.status, stored.hold) == (BuildStatus.HELD, Hold.DRAFT)
+    assert executor.built == []
+
+
+async def test_release_before_the_held_run_starts(
+    pool: asyncpg.Pool,
+    make_env: EnvFactory,
+    upstream: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The releasing event attaches to the run, so the run must build."""
+    create = db.get_or_create_build
+
+    async def create_then_release(*args: Any, **kwargs: Any) -> Any:
+        build, created = await create(*args, **kwargs)
+        await builds_q.set_build_hold(pool, id_=build.id_, hold=None)
+        return build, created
+
+    monkeypatch.setattr(db, "get_or_create_build", create_then_release)
+    eval_runner, executor = FakeEvalRunner([mk_job("a")]), FakeExecutor()
+    orchestrator, _, project = await make_env(eval_runner, executor)
+    await orchestrator.handle_change_event(pr_event(upstream, project, "race"))
+    assert executor.built == ["a"]
+    assert eval_runner.last_settings is not None
+    assert not eval_runner.last_settings.untrusted
+
+
+async def test_failed_untrusted_eval_runs_again_after_approval(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    """It can fail for lack of credentials, so it is not the verdict."""
+    eval_runner = FakeEvalRunner([mk_job("a")], error=EvalError("no access"))
+    executor = FakeExecutor()
+    orchestrator, reporter, project = await make_env(eval_runner, executor)
+    event = pr_event(upstream, project, "noaccess")
+    build = await orchestrator.handle_change_event(event)
+    assert build is not None
+    assert await build_status(pool, build.id_) == BuildStatus.HELD
+    assert evals(reporter) == [False]
+    assert finished(reporter) == [BuildStatus.HELD]
+
+    eval_runner.error = None
+    await orchestrator.handle_change_event(replace(event, hold=None))
+    assert await build_status(pool, build.id_) == BuildStatus.SUCCEEDED
+    assert executor.built == ["a"]
+
+
+async def test_push_of_a_tree_under_held_evaluation_is_built(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    """Merged while the held PR evaluates: sharing that run would leave
+    main without a build."""
+    eval_runner = FakeEvalRunner([mk_job("a")], block=asyncio.Event())
+    executor = FakeExecutor()
+    orchestrator, reporter, project = await make_env(eval_runner, executor)
+    event = pr_event(upstream, project, "merged")
+    held = asyncio.create_task(orchestrator.handle_change_event(event))
+    await wait_started(eval_runner.started, held)
+    push = asyncio.create_task(
+        orchestrator.handle_change_event(
+            ChangeEvent(repo=project, branch="main", commit_sha=event.commit_sha)
+        )
+    )
+    await asyncio.sleep(0.2)
+    assert eval_runner.block is not None
+    eval_runner.block.set()
+    await held
+    build = await push
+    assert build is not None
+    assert await build_status(pool, build.id_) == BuildStatus.SUCCEEDED
+    assert executor.built == ["a"]
+    assert finished(reporter) == [BuildStatus.HELD, BuildStatus.SUCCEEDED]
+
+
+async def test_held_pr_reusing_a_build_runs_no_effects(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    orchestrator, reporter, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), FakeExecutor()
+    )
+    event = pr_event(upstream, project, "reused")
+    await orchestrator.handle_change_event(
+        ChangeEvent(repo=project, branch="other", commit_sha=event.commit_sha)
+    )
+    before = await pool.fetchval("SELECT count(*) FROM work_queue")
+    await orchestrator.handle_change_event(event)
+    assert finished(reporter) == [BuildStatus.SUCCEEDED, BuildStatus.SUCCEEDED]
+    assert await pool.fetchval("SELECT count(*) FROM work_queue") == before

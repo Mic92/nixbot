@@ -11,13 +11,15 @@ import logging
 from typing import TYPE_CHECKING
 
 from . import db
-from .db import BuildStatus
+from .build_run import failed_status
+from .db_gen import approvals as approvals_q
 from .db_gen import builds as builds_q
 from .db_gen import maintenance as q
 from .events import (
     BuildResult,
     ChangeEvent,
     EvalReport,
+    Hold,
     effects_event_for_build,
     event_for_build,
 )
@@ -77,7 +79,8 @@ async def rerun(
 ) -> None:
     """Resume the pending attributes of a build from stored eval
     results, falling back to a re-evaluation. With `restart`, first
-    reset the build (or one attribute) to pending."""
+    reset the build (or one attribute) to pending. A held build is only
+    evaluated again: its PR's author may restart it."""
     o = s.orchestrator
     # Single writer: never reset or rerun under a live run.
     await o.wait_idle(build_id)
@@ -88,6 +91,15 @@ async def rerun(
     if project is None:
         return
     info = repo_info(project)
+    if (
+        build.hold == Hold.APPROVAL
+        and build.pr_number is not None
+        and await approvals_q.pr_approved(
+            s.pool, project_id=project.id_, pr_number=build.pr_number
+        )
+    ):
+        await builds_q.set_build_hold(s.pool, id_=build_id, hold=None)
+        build.hold = None
     if restart:
         await o.reset_build_for_restart(build_id, attr)
         build = await builds_q.get_build(o.pool, id_=build_id)
@@ -113,10 +125,10 @@ async def rerun(
         await db.set_build_status(
             s.orchestrator.pool,
             build_id,
-            BuildStatus.FAILED,
+            failed_status(event_for_build(info, build).hold),
             error="re-evaluation failed; see service logs",
         )
-        await _report_interrupted(s, resumable)
+        await _report_interrupted(s, info, build_id)
 
 
 async def _resumable_eval_jobs(
@@ -181,14 +193,14 @@ async def change_event_for(
     )
 
 
-async def _report_interrupted(s: CIService, resumable: ResumableBuild) -> None:
+async def _report_interrupted(s: CIService, info: RepoInfo, build_id: int) -> None:
     """Post the failure to the forge. Otherwise the commit status
     stays pending forever after an interrupted evaluation."""
-    build = await builds_q.get_build(s.orchestrator.pool, id_=resumable.build_id)
-    event = await change_event_for(s, resumable)
-    if build is None or event is None:
+    build = await builds_q.get_build(s.orchestrator.pool, id_=build_id)
+    if build is None:
         return
+    event = event_for_build(info, build)
     await s.orchestrator.reporter.eval_finished(event, build, EvalReport(success=False))
     await s.orchestrator.reporter.build_finished(
-        event, build, BuildResult(BuildStatus.FAILED, build.status_generation, [])
+        event, build, BuildResult(build.status, build.status_generation, [])
     )

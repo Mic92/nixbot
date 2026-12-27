@@ -39,8 +39,10 @@ class BuildStatus:
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    # Evaluated, not built, see events.Hold.
+    HELD = "held"
 
-    TERMINAL = frozenset({SUCCEEDED, FAILED, CANCELLED})
+    TERMINAL = frozenset({SUCCEEDED, FAILED, CANCELLED, HELD})
 
 
 # Attribute statuses that count as failures when aggregating.
@@ -61,6 +63,7 @@ async def get_or_create_build(  # noqa: PLR0913
     pr_number: int | None = None,
     pr_author: str | None = None,
     actor: str | None = None,
+    hold: str | None = None,
 ) -> tuple[BuildRecord, bool]:
     """Reuse keyed on post-merge tree hash across contexts."""
     async with pool.acquire() as conn, conn.transaction():
@@ -100,6 +103,7 @@ async def get_or_create_build(  # noqa: PLR0913
             pr_number=pr_number,
             pr_author=pr_author,
             actor=actor,
+            hold=hold,
         )
         return expect(row), True
 
@@ -112,6 +116,7 @@ async def create_failed_build(  # noqa: PLR0913
     error: str,
     pr_number: int | None = None,
     pr_author: str | None = None,
+    hold: str | None = None,
 ) -> BuildRecord:
     """A build that failed before evaluation (e.g. merge conflict);
     no tree hash exists, the status is reported on the head SHA."""
@@ -123,6 +128,7 @@ async def create_failed_build(  # noqa: PLR0913
         pr_number=pr_number,
         pr_author=pr_author,
         error=error,
+        hold=hold,
     )
     return expect(row)
 

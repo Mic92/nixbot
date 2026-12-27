@@ -65,9 +65,13 @@ async def replay_terminal_status(
     if build.status == BuildStatus.CANCELLED:
         await o.reporter.eval_cancelled(event, build)
     else:
-        eval_success = build.status == BuildStatus.SUCCEEDED or bool(
-            await builds_q.attribute_statuses(o.pool, build_id=build.id_)
-        )
+        attrs = await builds_q.attribute_statuses(o.pool, build_id=build.id_)
+        if build.status == BuildStatus.HELD:
+            eval_success = build.error is None and all(
+                a.status != "failed_eval" for a in attrs
+            )
+        else:
+            eval_success = build.status == BuildStatus.SUCCEEDED or bool(attrs)
         await o.reporter.eval_finished(event, build, EvalReport(success=eval_success))
     await o.reporter.build_finished(
         event, build, BuildResult(build.status, build.status_generation, [])

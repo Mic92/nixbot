@@ -25,12 +25,18 @@ from nixbot.config import (
 )
 from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
-from nixbot.events import BuildResult, NullStatusReporter
-from nixbot.forge import DiscoveredRepo
+from nixbot.events import BuildResult, Hold, NullStatusReporter
+from nixbot.forge import DiscoveredRepo, ForgeError
 from nixbot.schedule_runner import scheduled_worktree_id
 from nixbot.schedules import DueEffect, ScheduleWhen
 from nixbot.status import CommitStatusStore, PostedStatus, StatusState
-from nixbot.webhooks import ChangeRequest, CheckRerequested, PrApproved, PrClosed
+from nixbot.webhooks import (
+    ChangeRequest,
+    CheckRerequested,
+    PrApproved,
+    PrClosed,
+    PrComment,
+)
 from nixbot.work_queue import MAX_WORK_ATTEMPTS
 
 from .support import (
@@ -48,7 +54,6 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
-    from nixbot.events import RepoInfo
     from nixbot.service import CIService
 
 pytestmark = pytest.mark.usefixtures("fresh_work_queue")
@@ -355,9 +360,9 @@ async def test_tag_push_waits_for_a_branch_to_build_its_commit(
 async def test_pr_approval_gate(
     make_service: ServiceFactory, git_repo: tuple[Path, str]
 ) -> None:
-    """Untrusted GitHub PRs are held until approved. Approval builds
-    the held head and unlocks later pushes. Trusted authors and the
-    per-repo `require_approval = false` opt-out bypass the gate."""
+    """Untrusted GitHub PRs are only evaluated until approved. Approval
+    builds the held head and unlocks later pushes. Trusted authors and
+    the per-repo `require_approval = false` opt-out bypass the gate."""
     repo, sha = git_repo
     service, _app = await make_service(pr_approval=PrApprovalConfig(enable=True))
     pool = service.pool
@@ -366,19 +371,13 @@ async def test_pr_approval_gate(
         "SELECT forge_repo_id FROM projects WHERE id = $1", project_id
     )
     handled: list[tuple[int | None, str]] = []
-    gates: list[tuple[str, int]] = []
+    held: list[tuple[int | None, str]] = []
 
     async def fake_handle(event: Any, credentials: Any = None) -> None:
-        handled.append((event.pr_number, event.commit_sha))
-
-    class FakeGate:
-        async def approval_required(
-            self, repo: RepoInfo, sha: str, pr_number: int
-        ) -> None:
-            gates.append((sha, pr_number))
+        assert event.hold in (None, Hold.APPROVAL)
+        (held if event.hold else handled).append((event.pr_number, event.commit_sha))
 
     service.orchestrator.handle_change_event = fake_handle  # type: ignore[method-assign]
-    service.gate_poster = FakeGate()
 
     def pr(number: int, commit: str, association: str) -> ChangeRequest:
         return ChangeRequest(
@@ -404,7 +403,7 @@ async def test_pr_approval_gate(
     await service.submit(pr(6, "c2", "FIRST_TIME_CONTRIBUTOR"))
     await service.drain_work()
     assert handled == [(5, sha)]
-    assert gates == [("c1", 6), ("c2", 6)]
+    assert held == [(6, "c1"), (6, "c2")]
     pending = await approvals_q.pending_approvals(pool, project_id=project_id)
     assert [(p.pr_number, p.commit_sha) for p in pending] == [(6, "c2")]
 
@@ -422,7 +421,7 @@ async def test_pr_approval_gate(
     await service.submit(pr(6, "c3", "FIRST_TIME_CONTRIBUTOR"))
     await service.drain_work()
     assert handled[-1] == (6, "c3")
-    assert len(gates) == 2
+    assert len(held) == 2
 
     # Pre-approval (no held change yet) still unlocks the PR.
     await service.approve_pr(project_id, 8, "github:maint")
@@ -1395,3 +1394,165 @@ async def test_health_serves_while_startup_blocks(
         runner.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await runner
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_restart_does_not_release_a_held_build(
+    make_service: ServiceFactory, git_repo: tuple[Path, str], *, approved: bool
+) -> None:
+    """The PR's author may restart its builds, and a crash restarts them
+    by itself. Neither is an approval."""
+    repo, sha = git_repo
+    git(repo, "update-ref", "refs/pull/6/head", sha)
+    service, _app = await make_service(pr_approval=PrApprovalConfig(enable=True))
+    pool = service.pool
+    project_id = await seed_project(pool, f"file://{repo}")
+    if approved:
+        await approvals_q.approve_pr(
+            pool, project_id=project_id, pr_number=6, approved_by="github:maint"
+        )
+    events: list[Hold | None] = []
+
+    async def fake_run_build(
+        event: Any, build: Any, worktree_path: Path, credentials: Any = None
+    ) -> None:
+        events.append(event.hold)
+
+    service.orchestrator.run_build = fake_run_build  # type: ignore[method-assign]
+    expected = None if approved else Hold.APPROVAL
+    for number, status in enumerate(("held", "evaluating"), 1):
+        build_id = await insert_build(
+            pool,
+            project_id,
+            number=number,
+            commit_sha=sha,
+            pr_number=6,
+            status=status,
+        )
+        await pool.execute(
+            "UPDATE builds SET hold = 'approval' WHERE id = $1", build_id
+        )
+        if status == "held":
+            await service.restart_build(build_id)
+        else:
+            await service.recover_unfinished_builds()
+        await service.drain_work()
+        assert events.pop() == expected
+        await pool.execute("UPDATE builds SET status = 'held' WHERE id = $1", build_id)
+
+
+async def test_comment_on_an_unapproved_pr_runs_no_effects(service: CIService) -> None:
+    """Event effects see the PR's tree."""
+    pool = service.pool
+    project_id = await seed_project(pool, "http://x")
+    forge_repo_id = await pool.fetchval(
+        "SELECT forge_repo_id FROM projects WHERE id = $1", project_id
+    )
+    build_id = await insert_build(pool, project_id, pr_number=6, status="held")
+    comment = PrComment(
+        forge="github",
+        forge_repo_id=forge_repo_id,
+        pr_number=6,
+        actor="github:eve",
+        command="plan",
+        args="",
+    )
+    for hold, deliveries in (("approval", 0), ("draft", 1)):
+        await pool.execute("UPDATE builds SET hold = $2 WHERE id = $1", build_id, hold)
+        await service.submit(comment)
+        count = await pool.fetchval(
+            "SELECT count(*) FROM work_queue WHERE kind = 'deliver'"
+        )
+        assert count == deliveries
+
+
+async def test_draft_is_held_until_ready(
+    make_service: ServiceFactory, git_repo: tuple[Path, str]
+) -> None:
+    """A draft from outside needs both: the approval and to be ready."""
+    repo, sha = git_repo
+    service, _app = await make_service(pr_approval=PrApprovalConfig(enable=True))
+    pool = service.pool
+    project_id = await seed_project(pool, f"file://{repo}")
+    draft = ChangeRequest(
+        forge="github",
+        forge_repo_id=await pool.fetchval(
+            "SELECT forge_repo_id FROM projects WHERE id = $1", project_id
+        ),
+        branch="main",
+        commit_sha=sha,
+        pr_number=6,
+        author_association="NONE",
+        draft=True,
+    )
+    holds: list[Hold | None] = []
+
+    async def fake_handle(event: Any, credentials: Any = None) -> None:
+        holds.append(event.hold)
+
+    service.orchestrator.handle_change_event = fake_handle  # type: ignore[method-assign]
+    await service.submit(draft)
+    await service.drain_work()
+    await service.approve_pr(project_id, 6, "github:maint")
+    await service.drain_work()
+    await service.submit(dataclasses.replace(draft, draft=False))
+    await service.drain_work()
+    assert holds == [Hold.APPROVAL, Hold.DRAFT, None]
+
+
+@pytest.mark.parametrize(
+    ("answers", "hold"),
+    [
+        (["write"], None),
+        (["read"], Hold.APPROVAL),
+        ([ForgeError("rate limit"), "admin"], None),
+        ([ForgeError("down")] * MAX_WORK_ATTEMPTS, Hold.APPROVAL),
+    ],
+)
+async def test_author_with_write_access_is_no_outsider(
+    make_service: ServiceFactory,
+    git_repo: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[str | ForgeError],
+    hold: Hold | None,
+) -> None:
+    """A private membership shows as CONTRIBUTOR. A failed lookup must
+    not hold a member at once, and never let an outsider through."""
+    repo, sha = git_repo
+    service, _app = await make_service(
+        pr_approval=PrApprovalConfig(enable=True, trusted_associations=["MEMBER"]),
+    )
+    project_id = await seed_project(service.pool, f"file://{repo}")
+    left = list(answers)
+
+    class FakeForgePr:
+        async def permission(self, _project: Any, user: str) -> str:
+            assert user == "github:kim"
+            answer = left.pop(0)
+            if isinstance(answer, ForgeError):
+                raise answer
+            return answer
+
+    monkeypatch.setattr(type(service), "forge_pr", property(lambda _s: FakeForgePr()))
+    holds: list[Hold | None] = []
+
+    async def fake_handle(event: Any, credentials: Any = None) -> None:
+        holds.append(event.hold)
+
+    service.orchestrator.handle_change_event = fake_handle  # type: ignore[method-assign]
+    await service.submit(
+        ChangeRequest(
+            forge="github",
+            forge_repo_id=await service.pool.fetchval(
+                "SELECT forge_repo_id FROM projects WHERE id = $1", project_id
+            ),
+            branch="main",
+            commit_sha=sha,
+            pr_number=6,
+            pr_author="github:kim",
+            author_association="CONTRIBUTOR",
+        )
+    )
+    await service.drain_work()
+    assert holds == [hold]
+    assert left == []

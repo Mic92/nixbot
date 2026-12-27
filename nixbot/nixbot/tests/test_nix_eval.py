@@ -25,6 +25,7 @@ from nixbot.memory import (
     get_memory_info,
     parse_vm_stat,
 )
+from nixbot.models import NixEvalJobError, NixEvalJobSuccess
 from nixbot.nix_eval import (
     EvalError,
     EvalRunner,
@@ -120,6 +121,26 @@ def test_sandbox_command_mounts(tmp_path: Path) -> None:
     assert f"--ro-bind {netrc} /tmp/.netrc" in joined
     # The credentials directory must never be mounted.
     assert "CREDENTIALS_DIRECTORY" not in joined
+
+
+def test_untrusted_sandbox_hides_shared_state(tmp_path: Path) -> None:
+    socket = tmp_path / "daemon-socket"
+    socket.touch()
+    cache = tmp_path / "cache"
+    settings = EvalSettings(
+        gc_roots_dir=tmp_path / "gcroots",
+        nix_daemon_socket=socket,
+        extra_rw_paths=[cache],
+    )
+    joined = " ".join(build_sandbox_command(tmp_path / "wt", settings))
+    assert f"--bind {cache} {cache}" in joined
+    assert "/nix/var/nix/db" in joined
+
+    settings.untrusted = True
+    joined = " ".join(build_sandbox_command(tmp_path / "wt", settings))
+    assert f"--tmpfs {cache}" in joined
+    assert f"--bind {cache}" not in joined
+    assert "/nix/var/nix/db" not in joined
 
 
 def test_alternate_evaluator(tmp_path: Path) -> None:
@@ -342,6 +363,48 @@ async def test_eval_runner_integration(tmp_path: Path) -> None:
         flake, BranchConfig(attribute="hydraJobs.ci"), settings
     )
     assert [j.attr for j in result.jobs] == ["hydraJobs.ci.x86_64-linux.nested"]
+
+
+@pytest.mark.skipif(
+    shutil.which("nix-eval-jobs") is None or shutil.which("nix") is None,
+    reason="nix-eval-jobs not available",
+)
+async def test_untrusted_eval_builds_nothing(tmp_path: Path) -> None:
+    """Not even when the flake's own nixConfig allows it."""
+    flake = tmp_path / "repo"
+    flake.mkdir()
+    (flake / "flake.nix").write_text(
+        """
+        {
+          nixConfig.allow-import-from-derivation = true;
+          outputs = { self }:
+            let
+              drv = name: derivation {
+                inherit name;
+                system = "x86_64-linux";
+                builder = "/bin/sh";
+                args = [ "-c" "echo ${name} > $out" ];
+              };
+            in
+            {
+              checks.x86_64-linux.plain = drv "plain";
+              checks.x86_64-linux.ifd = drv (builtins.readFile (drv "imported"));
+            };
+        }
+        """
+    )
+    settings = EvalSettings(
+        gc_roots_dir=tmp_path / "gcroots",
+        sandbox=False,
+        systemd_scope=False,
+        untrusted=True,
+    )
+    result = await EvalRunner().run(flake, BranchConfig(), settings)
+    jobs = {job.attr: job for job in result.jobs}
+    assert isinstance(jobs["checks.x86_64-linux.plain"], NixEvalJobSuccess)
+    denied = jobs["checks.x86_64-linux.ifd"]
+    assert isinstance(denied, NixEvalJobError)
+    assert "allow-import-from-derivation" in denied.error
 
 
 @pytest.mark.skipif(

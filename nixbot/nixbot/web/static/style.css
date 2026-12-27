@@ -136,7 +136,8 @@ th {
 .running {
 	--status-color: var(--run);
 }
-.pending {
+.pending,
+.held {
 	--status-color: var(--queued);
 }
 .cancelled,
@@ -292,6 +293,9 @@ h2 .status-icon {
 .status-icon.ignored_failure::before,
 .status-icon.cancelled::before {
 	content: "\2715";
+}
+.status-icon.held::before {
+	content: "\2016";
 }
 .status-icon.building::before,
 .status-icon.evaluating::before,

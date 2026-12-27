@@ -618,6 +618,31 @@ def test_build_watch_reports_progress_and_failures(
     assert "error: boom" in out
 
 
+def test_held_build_has_its_own_exit_code() -> None:
+    """Neither a success to act on nor a failure to fix. A wait for one of
+    its attributes ends too, though that attribute stays pending."""
+    build = {"id": 9, "number": 5, "status": "held", "error": None}
+    attr = {"id": 1, "attr": "a", "status": "pending", "finished_at": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/builds/5"):
+            return httpx.Response(200, json={"build": build, "attributes": [attr]})
+        if path.endswith("/builds/5/attrs"):
+            return httpx.Response(200, json={"build": build, "items": []})
+        if path.endswith("/failures"):
+            return httpx.Response(200, json={**build, "failures": []})
+        raise AssertionError(path)
+
+    client = NixbotClient(
+        http=httpx.Client(
+            base_url="http://test", transport=httpx.MockTransport(handler)
+        )
+    )
+    assert cli.watch_build(client, REPO, 5) == cli.EXIT_HELD
+    assert cli.watch_attrs(client, REPO, 5, ["a"]) == cli.EXIT_HELD
+
+
 def test_sanitize_line_defuses_terminal_control_output() -> None:
     """VM/BIOS boot logs (SeaBIOS etc.) emit clear-screen, cursor moves and
     charset switches that must never reach our terminal, while colors stay."""
