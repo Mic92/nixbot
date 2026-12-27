@@ -22,7 +22,7 @@ from urllib.parse import quote
 from uuid import UUID  # noqa: TC003 (FastAPI needs the runtime type)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Mapping
 
 from http import HTTPStatus
 
@@ -61,12 +61,19 @@ from .queries import PAGE_SIZE, BuildFilters, WebQueries
 from .routing import register_owner_convertor
 from .state_routes import create_state_router
 from .task_routes import create_task_router
-from .templating import STATIC_DIR, CachedStaticFiles, make_env, repo_path
+from .templating import (
+    STATIC_DIR,
+    CachedStaticFiles,
+    bind_web_links,
+    make_env,
+    repo_path,
+)
 from .workload_routes import create_workload_identity_router
 
 if TYPE_CHECKING:
     from ..api_tokens import ApiTokenStore  # noqa: TID252
     from ..auth import AuthzConfig, SessionSigner  # noqa: TID252
+    from ..config import WebLinksConfig  # noqa: TID252
     from ..forge_pr import ForgePrClient  # noqa: TID252
     from ..forge_tokens import SessionRevocations  # noqa: TID252
     from ..visibility import VisibilityService  # noqa: TID252
@@ -888,12 +895,13 @@ following. See docs/CLI.md in the nixbot repository.
 """
 
 
-def create_app(
+def create_app(  # noqa: PLR0913
     pool: asyncpg.Pool,
     state_dir: Path | None = None,
     log_registry: LogRegistry | None = None,
     task_tokens: TaskTokens | None = None,
     identity_issuer: IdentityIssuer | None = None,
+    web_links: Mapping[str, WebLinksConfig] | None = None,
 ) -> FastAPI:
     broker = EventBroker(pool)
 
@@ -907,6 +915,7 @@ def create_app(
 
     app = FastAPI(title="nixbot", openapi_url="/api/openapi.json", lifespan=lifespan)
     ctx = WebContext(pool, state_dir)
+    bind_web_links(ctx.env, web_links or {})
     app.state.web_context = ctx
     # Exposed so tests can inject NOTIFY payloads.
     app.state.event_broker = broker

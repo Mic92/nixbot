@@ -331,6 +331,7 @@ async def build_service(config: Config) -> tuple[CIService, FastAPI]:
         orchestrator.log_registry,
         orchestrator.task_tokens,
         identity_issuer=identity_issuer,
+        web_links=config.web_links,
     )
     ctx = app.state.web_context
     authz = AuthzConfig(

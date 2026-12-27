@@ -24,6 +24,7 @@ from joserfc.jwk import KeySet
 
 from nixbot.auth import User
 from nixbot.build_scheduler import AttributeStatus
+from nixbot.config import WebLinksConfig
 from nixbot.db import BuildStatus
 from nixbot.db_gen import builds as builds_gen
 from nixbot.effects_state import TaskTokens
@@ -49,6 +50,7 @@ from nixbot.web.queries import PAGE_SIZE
 from nixbot.web.state_routes import create_state_router
 from nixbot.web.task_routes import create_task_router
 from nixbot.web.templating import (
+    bind_web_links,
     branch_url,
     commit_url,
     make_env,
@@ -68,7 +70,7 @@ from .support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from fastapi import FastAPI
 
@@ -733,6 +735,45 @@ def test_forge_urls() -> None:
     # ... but http(s) pull_based URLs keep their links.
     http = {"forge": "pull_based", "url": "https://host.example.com/acme/widget.git"}
     assert commit_url(http, "abc") == "https://host.example.com/acme/widget/commit/abc"
+
+
+def test_web_links_override_forge_urls() -> None:
+    """A repository's configured link templates replace its forge
+    links; other repositories keep the forge scheme."""
+    links = {
+        "gitea/acme/widget": WebLinksConfig(
+            branch="https://code.example.com/#/r/widget/{branch}",
+            commit="https://code.example.com/#/c/widget/{rev}",
+        ),
+        "gitea/acme/half": WebLinksConfig(commit="https://code.example.com/{rev}"),
+    }
+    env = make_env()
+    bind_web_links(env, links)
+    commit = cast("Callable[..., str]", env.globals["commit_url"])
+    branch = cast("Callable[..., str]", env.globals["branch_url"])
+    widget = {
+        "forge": "gitea",
+        "owner": "acme",
+        "name": "widget",
+        "url": "https://gitea.example.com/acme/widget.git",
+    }
+    assert (
+        branch(widget, "update/a b")
+        == "https://code.example.com/#/r/widget/update%2Fa%20b"
+    )
+    assert commit(widget, "abc") == "https://code.example.com/#/c/widget/abc"
+    # Build rows carry the repository name as project_name.
+    row = {**widget, "name": None, "project_name": "widget"}
+    assert commit(row, "abc") == "https://code.example.com/#/c/widget/abc"
+    half = {**widget, "name": "half", "url": "https://gitea.example.com/acme/half.git"}
+    assert commit(half, "abc") == "https://code.example.com/abc"
+    assert branch(half, "main") == "https://gitea.example.com/acme/half/src/branch/main"
+    other = {**widget, "name": "other", "url": "https://gitea.example.com/acme/o.git"}
+    assert commit(other, "abc") == "https://gitea.example.com/acme/o/commit/abc"
+    # Without links the forge helpers stay in place.
+    plain = make_env()
+    bind_web_links(plain, {})
+    assert plain.globals["commit_url"] is commit_url
 
 
 def test_link_macros_plain_for_ssh_pull_based() -> None:

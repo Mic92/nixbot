@@ -277,6 +277,17 @@ def glob_to_regex(glob: str) -> re.Pattern:
     return re.compile(glob.replace("*", ".*").replace("?", "."))
 
 
+class WebLinksConfig(BaseModel):
+    """URL templates replacing a repository's forge links in the web UI,
+    for a web frontend whose URLs don't follow its forge's scheme.
+    `{branch}` is the URL-quoted branch, `{rev}` the commit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    branch: str | None = None
+    commit: str | None = None
+
+
 class BranchConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -415,6 +426,8 @@ class Config(BaseModel):
     # Commit status context prefix. Buildbot-nix migrations can set
     # "buildbot" to keep existing branch protection rules working.
     status_context_prefix: str = "nixbot"
+    # Keyed by "<forge>/<owner>/<repo>", as on the repository's page.
+    web_links: dict[str, WebLinksConfig] = {}
     branches: BranchConfigDict = BranchConfigDict({})
     # Outside /nix/var/nix/gcroots (e.g. dev setups) nix-store
     # --add-root registers indirect roots, so any writable dir works.
