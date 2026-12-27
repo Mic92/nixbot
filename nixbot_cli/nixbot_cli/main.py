@@ -20,7 +20,6 @@ from .api import ApiError, NixbotClient, RepoRef
 from .config import Settings, config_path
 from .term import (
     FAILED_STATUSES,
-    GOOD_STATUSES,
     RUNNING_STATUSES,
     STATUS_LABELS,
     bold,
@@ -47,6 +46,7 @@ EFFECT_STATUS_POLL_SECONDS = 0.25
 EXIT_OK = 0
 EXIT_BUILD_FAILED = 1
 EXIT_USAGE = 2
+EXIT_HELD = 3
 EXIT_AUTH = 4
 
 
@@ -284,8 +284,14 @@ def cmd_build_watch(client: NixbotClient, args: argparse.Namespace) -> int:
         watcher = TtyWatch(client, repo, number, sys.stdout)
         status = watcher.run()
         print_failures(client, repo, number, status, watcher.finished)
-        return EXIT_OK if status in GOOD_STATUSES else EXIT_BUILD_FAILED
+        return build_exit_code(status)
     return watch_build(client, repo, number)
+
+
+def build_exit_code(status: str) -> int:
+    if status == "held":
+        return EXIT_HELD
+    return EXIT_BUILD_FAILED if status in FAILED_STATUSES else EXIT_OK
 
 
 def watch_build(client: NixbotClient, repo: RepoRef, number: int) -> int:
@@ -324,7 +330,7 @@ def watch_build(client: NixbotClient, repo: RepoRef, number: int) -> int:
             events = None
 
     print_failures(client, repo, number, build["status"], finished)
-    return EXIT_OK if build["status"] in GOOD_STATUSES else EXIT_BUILD_FAILED
+    return build_exit_code(build["status"])
 
 
 def watch_attrs(
@@ -332,7 +338,7 @@ def watch_attrs(
 ) -> int:
     """Wait for the given attributes to finish. Prints one verdict per
     attribute, and on failure its log tail plus a log URL. Exit 1 when
-    any of them failed."""
+    any of them failed, 3 when the build is held."""
     detail = client.build(repo, number)
     events: Iterator[dict] | None = None
     last_note = None
@@ -371,24 +377,29 @@ def watch_attrs(
             pending[name] = attr
         else:
             report(attr)
+    status = detail["build"]["status"]
     while pending:
-        if events is None:
-            events = client.events(build=detail["build"]["id"])
-        if next(events, None) is None:
-            events = None
+        if status in RUNNING_STATUSES:
+            if events is None:
+                events = client.events(build=detail["build"]["id"])
+            if next(events, None) is None:
+                events = None
         delta = client.finished_attrs(repo, number)
         for a in delta["items"]:
             if a["attr"] in pending:
                 del pending[a["attr"]]
                 report(a)
-        if pending and delta["build"]["status"] not in RUNNING_STATUSES:
+        status = delta["build"]["status"]
+        if pending and status not in RUNNING_STATUSES:
             # The build ended without them finishing (e.g. eval failure).
             final = client.build(repo, number)["attributes"]
             for name in list(pending):
                 report(_match_attr(final, name))
             break
 
-    return EXIT_BUILD_FAILED if failed else EXIT_OK
+    if failed:
+        return EXIT_BUILD_FAILED
+    return EXIT_HELD if status == "held" else EXIT_OK
 
 
 def cmd_build_restart(client: NixbotClient, args: argparse.Namespace) -> int:
@@ -502,7 +513,6 @@ def cmd_log(client: NixbotClient, args: argparse.Namespace) -> int:
         return _log_effect(client, repo, args.effect_run, args)
     number = resolve_build(client, repo, args.number)
     detail = client.build(repo, number)
-    build_failed = detail["build"]["status"] in FAILED_STATUSES
 
     if args.effect is not None:
         effect = _match_effect(detail["effects"], args.effect)
@@ -524,7 +534,7 @@ def cmd_log(client: NixbotClient, args: argparse.Namespace) -> int:
                     print(failure["error"])
                 if failure.get("log_tail"):
                     print(sanitize_block(failure["log_tail"]))
-        return EXIT_BUILD_FAILED if build_failed else EXIT_OK
+        return build_exit_code(detail["build"]["status"])
 
     attr = _match_attr(detail["attributes"], args.attr)
     drv = args.attr if args.attr.endswith(".drv") else None

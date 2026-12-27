@@ -163,12 +163,13 @@ nbo schedule run flake-update update -f   # stream its log, exit 1 if it fails
 
 ## Exit codes
 
-| code | meaning                                              |
-| ---- | ---------------------------------------------------- |
-| 0    | success                                              |
-| 1    | the build or attribute failed, or was only evaluated |
-| 2    | usage error / not found                              |
-| 4    | authentication or permission failure                 |
+| code | meaning                                                |
+| ---- | ------------------------------------------------------ |
+| 0    | success                                                |
+| 1    | the build or attribute failed                          |
+| 2    | usage error / not found                                |
+| 3    | evaluated, not built: a draft, or waiting for approval |
+| 4    | authentication or permission failure                   |
 
 Scripts and agents can also use the underlying HTTP API directly: every instance
 documents it under `/llms.txt` and `/api/openapi.json`.
