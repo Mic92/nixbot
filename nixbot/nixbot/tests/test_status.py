@@ -961,6 +961,30 @@ async def test_draft_leaves_the_build_pending() -> None:
     ]
 
 
+async def test_draft_after_a_finished_build_creates_a_new_check_run() -> None:
+    """GitHub keeps the conclusion of a completed run that is PATCHed
+    back to pending, so the draft would still show "cancelled"."""
+    calls: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append((request.method, body["status"], body.get("conclusion")))
+        return httpx.Response(201, json={"id": len(calls)})
+
+    reporter = ForgeStatusReporter(
+        {"github": _check_run_poster(httpx.MockTransport(handler))},
+        MemoryCommitStatuses(),
+        "https://ci.test",
+    )
+    await reporter.build_finished(EVENT, BUILD, BuildResult("cancelled", 0, []))
+    draft = replace(EVENT, pr_number=7, hold=Hold.DRAFT)
+    await reporter.build_finished(draft, BUILD, BuildResult("held", 0, []))
+    assert calls == [
+        ("POST", "completed", "cancelled"),
+        ("POST", "in_progress", None),
+    ]
+
+
 async def test_failure_of_an_attribute_no_longer_built_is_resolved() -> None:
     """A rebuild of the same commit without the attribute, e.g. after
     the PR's base dropped it, must not leave its failure behind."""
