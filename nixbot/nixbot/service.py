@@ -386,32 +386,41 @@ class CIService:
 
     async def _hold(
         self,
-        project_id: int,
+        project: Project,
         info: RepoInfo,
         change: ChangeRequest,
         credentials: FetchCredentials,
+        *,
+        last_attempt: bool,
     ) -> Hold | None:
         if change.pr_number is None:
             return None
         if await self._needs_approval(
-            project_id, change.pr_number, info, change, credentials
+            project,
+            change.pr_number,
+            info,
+            change,
+            credentials,
+            last_attempt=last_attempt,
         ):
             return Hold.APPROVAL
         return Hold.DRAFT if change.draft else None
 
-    async def _needs_approval(
+    async def _needs_approval(  # noqa: PLR0913
         self,
-        project_id: int,
+        project: Project,
         pr_number: int,
         info: RepoInfo,
         change: ChangeRequest,
         credentials: FetchCredentials,
+        *,
+        last_attempt: bool,
     ) -> bool:
         """Whether an untrusted PR waits for approval. See nixbot.approval."""
         if not approval.untrusted(self.config.pr_approval, change):
             return False
         if await approvals_q.pr_approved(
-            self.pool, project_id=project_id, pr_number=pr_number
+            self.pool, project_id=project.id_, pr_number=pr_number
         ):
             return False
         repo_config = await self.orchestrator.default_branch_repo_config(
@@ -419,7 +428,9 @@ class CIService:
         )
         if not repo_config.require_approval:
             return False
-        await approval.gate(self.pool, project_id, pr_number, change)
+        if await self._author_can_write(project, change, last_attempt=last_attempt):
+            return False
+        await approval.gate(self.pool, project.id_, pr_number, change)
         logger.info(
             "pull request held for approval",
             extra={
@@ -430,6 +441,25 @@ class CIService:
             },
         )
         return True
+
+    async def _author_can_write(
+        self, project: Project, change: ChangeRequest, *, last_attempt: bool
+    ) -> bool:
+        """author_association does not say it: GitHub reports a member
+        whose membership is private like an outsider."""
+        try:
+            level = await self.forge_pr.permission(project, change.pr_author)
+        except Exception as e:
+            if not last_attempt:
+                raise TransientError(
+                    str(e), retry_after=getattr(e, "retry_after", None)
+                ) from e
+            logger.exception(
+                "permission lookup failed, holding the pull request",
+                extra={"repo": project.name, "pr": change.pr_number},
+            )
+            return False
+        return level in ("write", "admin")
 
     async def _process_change(
         self, change: ChangeRequest, *, last_attempt: bool
@@ -452,7 +482,9 @@ class CIService:
         *,
         last_attempt: bool,
     ) -> None:
-        hold = await self._hold(project.id_, info, change, credentials)
+        hold = await self._hold(
+            project, info, change, credentials, last_attempt=last_attempt
+        )
         if change.tag is not None:
             peeled = await self._peel_tag(info, change, change.tag, credentials)
             if not last_attempt and not await self._tree_built(

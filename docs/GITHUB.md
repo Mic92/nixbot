@@ -140,14 +140,16 @@ whose `author_association` is not in `prApproval.trustedAssociations` (default
 `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`) are evaluated, but not built.
 Drop `CONTRIBUTOR` to also hold authors who had a commit merged. Pull requests
 whose head branch is in the repository itself (GitHub Apps, bots, maintainers
-pushing branches) always build, since that already required write access
-(repositories opt out with `require_approval = false` in the default branch's
-`nixbot.toml`). `nixbot/nix-build` becomes an `action_required` check run with
-an **Approve CI** button. GitHub shows that button only to users with write
-access. The project page in the web UI offers the same to repo writers and
-instance admins (`POST /api/repos/github/<owner>/<repo>/pulls/<n>/approve`).
-Approval unlocks the whole pull request: the held head builds immediately and
-later pushes build without asking again. Gitea and GitLab are unaffected.
+pushing branches) always build, since that already required write access. So do
+those of authors with write access, whose `author_association` can be
+`CONTRIBUTOR` when their membership is private (repositories opt out with
+`require_approval = false` in the default branch's `nixbot.toml`).
+`nixbot/nix-build` becomes an `action_required` check run with an **Approve CI**
+button. GitHub shows that button only to users with write access. The project
+page in the web UI offers the same to repo writers and instance admins
+(`POST /api/repos/github/<owner>/<repo>/pulls/<n>/approve`). Approval unlocks
+the whole pull request: the held head builds immediately and later pushes build
+without asking again. Gitea and GitLab are unaffected.
 
 Nobody has vouched for the code at that point, so this evaluation runs with
 import-from-derivation and the flake's `nixConfig` off, without credentials or

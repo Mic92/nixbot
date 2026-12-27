@@ -1,10 +1,11 @@
 """Approval gate for pull requests from outside contributors.
 
-GitHub only: the webhook carries `author_association`; PRs whose head
-branch is in the base repository are trusted regardless. Untrusted PRs
-are evaluated (see EvalSettings.untrusted) and get an `action_required`
-check run with an approve button instead of a build. The click arrives
-as `check_run.requested_action` (GitHub shows the button only to users
+GitHub only: the webhook carries `author_association`. PRs whose head
+branch is in the base repository, or whose author can write to it, are
+trusted regardless. Untrusted PRs are evaluated (see
+EvalSettings.untrusted) and get an `action_required` check run with an
+approve button instead of a build. The click arrives as
+`check_run.requested_action` (GitHub shows the button only to users
 with write access). The web UI offers the same to repo writers.
 Approval unlocks the PR, later pushes build. Repositories opt out with
 `require_approval = false` in nixbot.toml.

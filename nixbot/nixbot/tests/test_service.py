@@ -26,7 +26,7 @@ from nixbot.config import (
 from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
 from nixbot.events import BuildResult, Hold, NullStatusReporter
-from nixbot.forge import DiscoveredRepo
+from nixbot.forge import DiscoveredRepo, ForgeError
 from nixbot.schedule_runner import scheduled_worktree_id
 from nixbot.schedules import DueEffect, ScheduleWhen
 from nixbot.status import CommitStatusStore, PostedStatus, StatusState
@@ -1498,3 +1498,61 @@ async def test_draft_is_held_until_ready(
     await service.submit(dataclasses.replace(draft, draft=False))
     await service.drain_work()
     assert holds == [Hold.APPROVAL, Hold.DRAFT, None]
+
+
+@pytest.mark.parametrize(
+    ("answers", "hold"),
+    [
+        (["write"], None),
+        (["read"], Hold.APPROVAL),
+        ([ForgeError("rate limit"), "admin"], None),
+        ([ForgeError("down")] * MAX_WORK_ATTEMPTS, Hold.APPROVAL),
+    ],
+)
+async def test_author_with_write_access_is_no_outsider(
+    make_service: ServiceFactory,
+    git_repo: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[str | ForgeError],
+    hold: Hold | None,
+) -> None:
+    """A private membership shows as CONTRIBUTOR. A failed lookup must
+    not hold a member at once, and never let an outsider through."""
+    repo, sha = git_repo
+    service, _app = await make_service(
+        pr_approval=PrApprovalConfig(enable=True, trusted_associations=["MEMBER"]),
+    )
+    project_id = await seed_project(service.pool, f"file://{repo}")
+    left = list(answers)
+
+    class FakeForgePr:
+        async def permission(self, _project: Any, user: str) -> str:
+            assert user == "github:kim"
+            answer = left.pop(0)
+            if isinstance(answer, ForgeError):
+                raise answer
+            return answer
+
+    monkeypatch.setattr(type(service), "forge_pr", property(lambda _s: FakeForgePr()))
+    holds: list[Hold | None] = []
+
+    async def fake_handle(event: Any, credentials: Any = None) -> None:
+        holds.append(event.hold)
+
+    service.orchestrator.handle_change_event = fake_handle  # type: ignore[method-assign]
+    await service.submit(
+        ChangeRequest(
+            forge="github",
+            forge_repo_id=await service.pool.fetchval(
+                "SELECT forge_repo_id FROM projects WHERE id = $1", project_id
+            ),
+            branch="main",
+            commit_sha=sha,
+            pr_number=6,
+            pr_author="github:kim",
+            author_association="CONTRIBUTOR",
+        )
+    )
+    await service.drain_work()
+    assert holds == [hold]
+    assert left == []
