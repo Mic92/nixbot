@@ -259,6 +259,9 @@ class PostBuildStep(BaseModel):
     environment: Mapping[str, str | Interpolate]
     command: list[str | Interpolate]
     warn_only: bool = False
+    # Also run for attributes a push didn't build itself: already in the
+    # local store, or from a reused build. The step must be idempotent.
+    run_on_skipped: bool = False
 
 
 class UploaderConfig(BaseModel):

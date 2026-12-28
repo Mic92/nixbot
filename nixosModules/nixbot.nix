@@ -156,6 +156,7 @@ let
         environment = step.environment;
         command = step.command;
         warn_only = step.warnOnly;
+        run_on_skipped = step.runOnSkipped;
       }) cfg.postBuildSteps;
       uploaders = map (u: {
         inherit (u) name environment command;
@@ -929,6 +930,22 @@ in
               type = lib.types.bool;
               default = false;
               description = "Failures only warn instead of failing the build.";
+            };
+
+            runOnSkipped = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Also run for attributes a push didn't build itself: the
+                output is already in the local store (a manual deploy,
+                another branch), or the push has the same content as an
+                earlier build and reuses it (a merged pull request, a
+                revert). Never runs for pull requests. Steps interrupted
+                by a service restart run again. The step must be
+                idempotent.
+                Its output goes to the service log; a failure is logged
+                and doesn't fail the build.
+              '';
             };
           };
         }

@@ -35,7 +35,7 @@ from .live_warnings import LiveWarningAggregator
 from .memory import calculate_eval_workers
 from .models import CacheStatus, NixEvalJobSuccess
 from .nix_eval import EvalError, EvalResult, EvalSettings
-from .post_build import build_props, run_post_build_steps
+from .post_build import build_props, run_post_build_steps, run_steps_on_skipped
 from .repo_config import BranchConfig
 from .store_token import store_token_file
 from .workload_identity import identity_from_event
@@ -591,6 +591,12 @@ async def build_attributes(  # noqa: PLR0913
         )
         post_process_error = str(e)
 
+    # From the rows, not schedule_result: a run resumed after a crash
+    # doesn't schedule the attributes skipped before it.
+    await run_steps_on_skipped(
+        o, event, build, worktree_path, {AttributeStatus.skipped_local}
+    )
+
     status, generation = await db.aggregate_build(o.pool, build.id_)
     if post_process_error is not None:
         status = BuildStatus.FAILED
@@ -615,6 +621,7 @@ async def build_attributes(  # noqa: PLR0913
         build,
         BuildResult(status, generation, schedule_result.results),
         eval_success=True,
+        worktree_path=worktree_path,
     )
     o.release_run(build.id_)
     await after_build(
