@@ -796,8 +796,15 @@ class CIService:
         rows) re-evaluate via the rerun path."""
         settled_effects = await fail_interrupted_effects(self.pool, self._started_at)
         await self._report_interrupted_effects(settled_effects)
+        # An attribute interrupted after its build may have missed its
+        # post-build steps: leave it to the rerun, whose build is a no-op.
+        settle = not any(s.run_on_skipped for s in self.config.post_build_steps)
         for resumable in await find_unfinished_builds(self.pool):
-            remaining, settled = await settle_already_built(self.pool, resumable)
+            remaining, settled = (
+                await settle_already_built(self.pool, resumable)
+                if settle
+                else (resumable.pending_jobs, [])
+            )
             if settled:
                 # Recovered results still need gcroots/outputs updates.
                 event = await restart_dispatch.change_event_for(self, resumable)

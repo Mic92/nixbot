@@ -2870,6 +2870,121 @@ async def test_post_build_steps_run_on_skipped_opt_in(
     assert seen.read_text().splitlines() == ["release /nix/store/a-out"]
 
 
+def record_steps(orchestrator: Orchestrator, seen: Path) -> None:
+    """A "release" step opted in to skipped attributes, "notify" not."""
+    orchestrator.config.post_build_steps = [
+        PostBuildStep(
+            name=name,
+            environment={
+                "LINE": Interpolate(
+                    f"{name} %(prop:branch)s %(prop:revision)s %(prop:out_path)s"
+                )
+            },
+            command=["sh", "-c", f'echo "$LINE" >> {seen}'],
+            run_on_skipped=opt_in,
+        )
+        for name, opt_in in (("release", True), ("notify", False))
+    ]
+
+
+async def test_post_build_steps_run_for_reused_build(
+    make_env: EnvFactory, tmp_path: Path, upstream: Path
+) -> None:
+    """A push reusing another branch's build runs the opted-in steps
+    with its own branch and revision; a pull request doesn't."""
+    branch_sha = add_commit(upstream, "reused-steps")
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner(
+            [
+                mk_job("a", out="/nix/store/a-out"),
+                mk_job("b", cache_status=CacheStatus.local, out="/nix/store/b-out"),
+            ]
+        ),
+        FakeExecutor(),
+        name="reused-steps",
+    )
+    seen = tmp_path / "seen"
+    record_steps(orchestrator, seen)
+    first = await orchestrator.handle_change_event(
+        ChangeEvent(repo=project, branch="update/x", commit_sha=branch_sha)
+    )
+    seen.unlink()
+
+    git(upstream, "commit", "--allow-empty", "-m", "reused-steps-merge")
+    main_sha = git(upstream, "rev-parse", "HEAD")
+    await orchestrator.handle_change_event(
+        ChangeEvent(repo=project, branch="main", commit_sha=main_sha, pr_number=3)
+    )
+    assert not seen.exists()
+    second = await orchestrator.handle_change_event(
+        ChangeEvent(repo=project, branch="main", commit_sha=main_sha)
+    )
+    assert first is not None
+    assert second is not None
+    assert first.id_ == second.id_
+    assert sorted(seen.read_text().splitlines()) == [
+        f"release main {main_sha} /nix/store/a-out",
+        f"release main {main_sha} /nix/store/b-out",
+    ]
+
+
+async def test_post_build_steps_run_for_linked_push(
+    make_env: EnvFactory, tmp_path: Path, upstream: Path
+) -> None:
+    """Same for a push attached to a build that is still running."""
+    sha = add_commit(upstream, "linked-steps")
+    executor = FakeExecutor(gate=asyncio.Event())
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner([mk_job("a", out="/nix/store/a-out")]),
+        executor,
+        name="linked-steps",
+    )
+    seen = tmp_path / "seen"
+    record_steps(orchestrator, seen)
+    task = asyncio.create_task(
+        orchestrator.handle_change_event(
+            ChangeEvent(repo=project, branch="update/x", commit_sha=sha)
+        )
+    )
+    await wait_started(executor.started, task)
+    await orchestrator.handle_change_event(
+        ChangeEvent(repo=project, branch="main", commit_sha=sha)
+    )
+    assert not seen.exists()
+    assert executor.gate is not None
+    executor.gate.set()
+    await task
+    assert seen.read_text().splitlines() == [
+        f"release update/x {sha} /nix/store/a-out",
+        f"notify update/x {sha} /nix/store/a-out",
+        f"release main {sha} /nix/store/a-out",
+    ]
+
+
+async def test_post_build_steps_run_for_attributes_skipped_before_a_crash(
+    pool: asyncpg.Pool, make_env: EnvFactory, tmp_path: Path, upstream: Path
+) -> None:
+    """A resumed build has no job for an attribute that was already
+    recorded as skipped, but still runs its steps."""
+    sha = add_commit(upstream, "resumed-steps")
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner(
+            [mk_job("a", cache_status=CacheStatus.local, out="/nix/store/a-out")]
+        ),
+        FakeExecutor(),
+        name="resumed-steps",
+    )
+    build = await orchestrator.handle_change_event(
+        ChangeEvent(repo=project, branch="main", commit_sha=sha)
+    )
+    assert build is not None
+    seen = tmp_path / "seen"
+    record_steps(orchestrator, seen)
+    await pool.execute("UPDATE builds SET status = 'building' WHERE id = $1", build.id_)
+    await orchestrator.rerun_pending_attributes(project, build, [])
+    assert seen.read_text().splitlines() == [f"release main {sha} /nix/store/a-out"]
+
+
 async def test_effects_phase_error_keeps_succeeded_build(
     pool: asyncpg.Pool,
     make_env: EnvFactory,

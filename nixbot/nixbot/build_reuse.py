@@ -23,6 +23,7 @@ from .effects_run import post_effects_summary
 from .events import BuildResult, EvalReport
 from .gcroots import GcrootRegistrationError
 from .gitrepo import GitError, run_git
+from .post_build import run_steps_on_skipped
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 async def attach_linked_event(
-    o: Orchestrator, event: ChangeEvent, build: BuildRecord
+    o: Orchestrator, event: ChangeEvent, build: BuildRecord, worktree_path: Path
 ) -> None:
     """In-flight (or recovering) build shared with another context:
     attach for the final status fan-out."""
@@ -49,6 +50,8 @@ async def attach_linked_event(
     if current is not None and current.status in BuildStatus.TERMINAL:
         with contextlib.suppress(KeyError, ValueError):
             o.linked_events[build.id_].remove(event)
+        if current.status != BuildStatus.CANCELLED:
+            await run_steps_on_skipped(o, event, current, worktree_path)
         await replay_terminal_status(o, event, current)
         await o.deliver_tag(event, current, current.status)
         await deliver_branch_push(o, event, current)
@@ -103,10 +106,14 @@ async def finish_linked(
     result: BuildResult,
     *,
     eval_success: bool | None = None,
+    worktree_path: Path | None = None,
 ) -> None:
     """Final status fan-out for second contexts attached to this
-    build. eval_success is None when no eval result exists."""
+    build. eval_success is None when no eval result exists, and
+    worktree_path when no attribute was built."""
     for linked in o.linked_events.pop(build.id_, []):
+        if worktree_path is not None and result.status != BuildStatus.CANCELLED:
+            await run_steps_on_skipped(o, linked, build, worktree_path)
         if eval_success is not None:
             await o.reporter.eval_finished(
                 linked, build, EvalReport(success=eval_success)
@@ -160,7 +167,7 @@ async def reuse_terminal_build(  # noqa: PLR0913
     the existing result for this context. Still register so an
     in-flight build of this context's previous content is
     superseded, and a push reusing a PR build gets its
-    gcroots/outputs updates."""
+    gcroots/outputs updates and post-build steps."""
     logger.info(
         "reusing build for tree hash",
         extra={"build_id": build.id_, "tree_hash": tree_hash},
@@ -186,6 +193,8 @@ async def reuse_terminal_build(  # noqa: PLR0913
             logger.exception(
                 "gcroots/outputs for reused build failed", extra={"build_id": build.id_}
             )
+    # Even for a failed build: its good attributes ran their steps too.
+    await run_steps_on_skipped(o, event, build, worktree_path)
     await after_build(
         o,
         event,

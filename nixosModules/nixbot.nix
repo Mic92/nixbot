@@ -936,10 +936,13 @@ in
               type = lib.types.bool;
               default = false;
               description = ''
-                Also run for attributes skipped because their output is
-                already in the local store, on pushes only: an output
-                built outside nixbot (a manual deploy, another branch)
-                then still reaches the step. The step must be idempotent.
+                Also run for attributes a push didn't build itself: the
+                output is already in the local store (a manual deploy,
+                another branch), or the push has the same content as an
+                earlier build and reuses it (a merged pull request, a
+                revert). Never runs for pull requests. Steps interrupted
+                by a service restart run again. The step must be
+                idempotent.
                 Its output goes to the service log; a failure is logged
                 and doesn't fail the build.
               '';

@@ -8,6 +8,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -16,9 +17,11 @@ import pytest
 from nixbot.api_tokens import ApiTokenStore
 from nixbot.auth import AuthzConfig, User
 from nixbot.bootstrap import build_service
+from nixbot.config import PostBuildStep
 from nixbot.db_gen import builds as builds_q
 from nixbot.events import BuildResult, ChangeEvent, NullStatusReporter
 from nixbot.executor import attribute_log_path
+from nixbot.recovery import settle_already_built
 from nixbot.service import RetryingReporter, repo_info
 from nixbot.status import StatusPostError, _raise_for_status
 from nixbot.visibility import AccessCache, VisibilityService
@@ -1094,6 +1097,51 @@ async def test_recovery_reports_interrupted_effects(
 
         assert finished == [("deploy", False)]
         assert summaries == [(1, 0)]
+    finally:
+        await pool.close()
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+async def test_recovery_leaves_built_attributes_to_post_build_steps(
+    postgres_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opt_in: bool
+) -> None:
+    """An attribute interrupted after its build but before its steps must
+    not be settled as succeeded when a step wants every output."""
+
+    async def all_valid(paths: list[str]) -> set[str]:
+        return set(paths)
+
+    monkeypatch.setattr(
+        "nixbot.service.settle_already_built",
+        partial(settle_already_built, path_checker=all_valid),
+    )
+    config = make_config(postgres_dsn, tmp_path / "state")
+    config.gcroots_dir = tmp_path / "gcroots"
+    config.post_build_steps = [
+        PostBuildStep(
+            name="release", environment={}, command=["true"], run_on_skipped=opt_in
+        )
+    ]
+    service, _app = await build_service(config)
+    pool = service.pool
+    try:
+        project_id = await insert_project(
+            pool, forge_repo_id=f"86-{opt_in}", url="http://x"
+        )
+        build_id = await insert_build(
+            pool, project_id, commit_sha="c1", tree_hash="t1", status="building"
+        )
+        await pool.execute(
+            "INSERT INTO build_attributes (build_id, attr, system, drv_path, outputs, status) "
+            "VALUES ($1, 'a', 'x86_64-linux', '/nix/store/a.drv', "
+            """'{"out": "/nix/store/a-out"}', 'building')""",
+            build_id,
+        )
+        await service.recover_unfinished_builds()
+        status = await pool.fetchval(
+            "SELECT status FROM build_attributes WHERE build_id = $1", build_id
+        )
+        assert status == ("building" if opt_in else "succeeded")
     finally:
         await pool.close()
 

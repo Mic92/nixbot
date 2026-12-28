@@ -12,6 +12,7 @@ failing the attribute.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -21,16 +22,23 @@ from typing import TYPE_CHECKING
 
 from nixbot_effects.proc import ProcessGroup
 
+from .build_scheduler import AttributeStatus
+from .db_gen import maintenance as q
 from .gcroots import safe_attr_filename
+from .models import NixEvalJobSuccess
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from .config import Interpolate, PostBuildStep
+    from .db import BuildRecord
     from .events import ChangeEvent
-    from .models import NixEvalJobSuccess
+    from .orchestrator import Orchestrator
 
 logger = logging.getLogger(__name__)
+
+# Attributes whose output exists once their build settled.
+BUILT = frozenset({AttributeStatus.succeeded, AttributeStatus.skipped_local})
 
 # Hard cap on one post-build step: a hung cachix/upload step must not
 # block the attribute forever.
@@ -187,3 +195,57 @@ async def run_post_build_steps(
         result = await run_post_build_step(step, props, cwd)
         results.append(result)
     return results
+
+
+async def run_steps_on_skipped(
+    o: Orchestrator,
+    event: ChangeEvent,
+    build: BuildRecord,
+    worktree_path: Path,
+    statuses: Collection[str] = BUILT,
+) -> None:
+    """Steps with run_on_skipped for attributes this event didn't build:
+    outputs already in the local store, or (all of BUILT) a build shared
+    with another context, whose steps saw that context's branch.
+
+    A release or upload step still has to see them. There is no log to
+    write to, so the output goes to the service log, and a failure
+    doesn't change the build's status. Never raises.
+    """
+    steps = [s for s in o.config.post_build_steps if s.run_on_skipped]
+    if not steps or event.pr_number is not None:
+        return
+    try:
+        rows = await q.attributes_for_builds(o.pool, build_ids=[build.id_])
+        for row in rows:
+            if row.status not in statuses or not row.drv_path:
+                continue
+            job = NixEvalJobSuccess(
+                attr=row.attr,
+                attr_path=row.attr.split("."),
+                needed_builds=[],
+                needed_substitutes=[],
+                drv_path=row.drv_path,
+                name=row.attr,
+                outputs=json.loads(row.outputs) if row.outputs else {},
+                system=row.system or "",
+            )
+            for step in await run_post_build_steps(
+                steps, build_props(event, job), worktree_path
+            ):
+                logger.log(
+                    logging.ERROR if step.failed else logging.INFO,
+                    "post-build step for skipped attribute",
+                    extra={
+                        "build_id": build.id_,
+                        "attr": row.attr,
+                        "step": step.name,
+                        "success": step.success,
+                        "output": step.output[-2000:],
+                    },
+                )
+    except Exception:
+        logger.exception(
+            "post-build steps for skipped attributes failed",
+            extra={"build_id": build.id_},
+        )

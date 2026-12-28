@@ -35,7 +35,7 @@ from .live_warnings import LiveWarningAggregator
 from .memory import calculate_eval_workers
 from .models import CacheStatus, NixEvalJobSuccess
 from .nix_eval import EvalError, EvalResult, EvalSettings
-from .post_build import build_props, run_post_build_steps
+from .post_build import build_props, run_post_build_steps, run_steps_on_skipped
 from .repo_config import BranchConfig
 from .store_token import store_token_file
 from .workload_identity import identity_from_event
@@ -220,42 +220,6 @@ def _eval_settings(
         eval_systems=o.config.eval_systems,
         legacy_attr_prefix=o.config.legacy_attr_prefix,
     )
-
-
-async def _post_build_skipped(
-    o: Orchestrator,
-    event: ChangeEvent,
-    results: list[AttributeResult],
-    worktree_path: Path,
-) -> None:
-    """Steps with run_on_skipped for skipped-as-local attributes.
-
-    An output built outside nixbot (a manual deploy, another branch) is
-    skipped, yet a release or upload step still has to see it. Skipped
-    attributes have no log, so the output goes to the service log, and a
-    failure doesn't change the build's status.
-    """
-    steps = [s for s in o.config.post_build_steps if s.run_on_skipped]
-    if not steps:
-        return
-    for result in results:
-        if result.status != AttributeStatus.skipped_local or not isinstance(
-            result.job, NixEvalJobSuccess
-        ):
-            continue
-        for step in await run_post_build_steps(
-            steps, build_props(event, result.job), worktree_path
-        ):
-            logger.log(
-                logging.ERROR if step.failed else logging.INFO,
-                "post-build step for skipped attribute",
-                extra={
-                    "attr": result.attr,
-                    "step": step.name,
-                    "success": step.success,
-                    "output": step.output[-2000:],
-                },
-            )
 
 
 async def _settle_aborted(
@@ -627,8 +591,11 @@ async def build_attributes(  # noqa: PLR0913
         )
         post_process_error = str(e)
 
-    if event.pr_number is None:
-        await _post_build_skipped(o, event, schedule_result.results, worktree_path)
+    # From the rows, not schedule_result: a run resumed after a crash
+    # doesn't schedule the attributes skipped before it.
+    await run_steps_on_skipped(
+        o, event, build, worktree_path, {AttributeStatus.skipped_local}
+    )
 
     status, generation = await db.aggregate_build(o.pool, build.id_)
     if post_process_error is not None:
@@ -654,6 +621,7 @@ async def build_attributes(  # noqa: PLR0913
         build,
         BuildResult(status, generation, schedule_result.results),
         eval_success=True,
+        worktree_path=worktree_path,
     )
     o.release_run(build.id_)
     await after_build(

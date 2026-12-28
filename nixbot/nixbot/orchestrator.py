@@ -434,7 +434,7 @@ class Orchestrator:
                 )
             return
         if not rebuild:
-            await build_reuse.attach_linked_event(self, event, build)
+            await build_reuse.attach_linked_event(self, event, build, worktree_path)
             return
         try:
             await self.run_build(event, build, worktree_path, credentials)
@@ -629,10 +629,17 @@ class Orchestrator:
         result: BuildResult,
         *,
         eval_success: bool | None = None,
+        worktree_path: Path | None = None,
     ) -> None:
         """Final status fan-out for second contexts attached to this
         build. eval_success is None when no eval result exists."""
-        await build_reuse.finish_linked(self, build, result, eval_success=eval_success)
+        await build_reuse.finish_linked(
+            self,
+            build,
+            result,
+            eval_success=eval_success,
+            worktree_path=worktree_path,
+        )
 
     async def post_process_skipped(
         self, event: ChangeEvent, skipped: list[tuple[str, str]]

@@ -259,8 +259,8 @@ class PostBuildStep(BaseModel):
     environment: Mapping[str, str | Interpolate]
     command: list[str | Interpolate]
     warn_only: bool = False
-    # Also run for attributes skipped because their output is already in
-    # the local store (push events only). The step must be idempotent.
+    # Also run for attributes a push didn't build itself: already in the
+    # local store, or from a reused build. The step must be idempotent.
     run_on_skipped: bool = False
 
 
