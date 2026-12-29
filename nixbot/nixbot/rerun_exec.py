@@ -94,16 +94,24 @@ async def rerun_pending_attributes(
             ]
         # No re-eval happens on this path. Go straight to building.
         await db.set_build_status(o.pool, build.id_, BuildStatus.BUILDING)
-        # Register so supersede/PR-close cancellation also covers
-        # recovered and restarted builds.
-        o.canceller.register(
-            info.id,
-            branch_key(build.branch, build.pr_number),
-            build.id_,
-            build.tree_hash or "",
-            build.commit_sha,
-            cancel_event,
-        )
+        key = branch_key(build.branch, build.pr_number)
+        current = o.canceller.tracked_build_for(info.id, key)
+        # A build awaiting crash recovery is tracked but does not run.
+        if current is not None and current > build.id_ and current in o.cancel_events:
+            # New content was pushed while this rerun was queued. End it
+            # like a rerun that the push finds already running.
+            cancel_event.set()
+        else:
+            # Register so supersede/PR-close cancellation also covers
+            # recovered and restarted builds.
+            o.canceller.register(
+                info.id,
+                key,
+                build.id_,
+                build.tree_hash or "",
+                build.commit_sha,
+                cancel_event,
+            )
         async with rerun_worktree(o, info, build, "rerun", credentials) as (
             event,
             worktree_path,
