@@ -718,10 +718,17 @@ class ForgeStatusReporter:
                 attr=attr,
                 force_new=True,
             )
+        summary = f"{self.context_prefix}/nix-build"
+        if attr is not None:
+            posted = await self.statuses.get(event.repo.id, event.commit_sha, summary)
+            if posted is not None and posted.state is StatusState.pending:
+                # The restart joined a live run. The end of the build
+                # settles one check run, a second one would stay open.
+                return
         await self._post(
             event,
             build,
-            f"{self.context_prefix}/nix-build",
+            summary,
             StatusState.pending,
             "rebuilding",
             force_new=True,

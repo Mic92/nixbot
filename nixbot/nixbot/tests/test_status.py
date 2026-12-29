@@ -250,6 +250,19 @@ async def test_build_restarted_posts_pending_new_runs() -> None:
     ]
 
 
+async def test_restart_joining_a_build_keeps_its_check_run() -> None:
+    """The end of the build settles one nix-build run. A second one
+    would leave the first in progress."""
+    reporter, poster, store = make_reporter()
+    await store.set(
+        1, "sha1", "nixbot/nix-build", PostedStatus(StatusState.pending, run_id=5)
+    )
+    await reporter.build_restarted(EVENT, BUILD, "x86_64-linux.foo")
+    assert [p.context for p in poster.posts] == [
+        "nixbot/nix-build github:acme/widget#checks.x86_64-linux.foo"
+    ]
+
+
 def test_eval_description_warning_count() -> None:
     assert eval_description(True, []) == "evaluation succeeded"
     assert eval_description(True, ["w"]) == "evaluation succeeded (1 warning)"
