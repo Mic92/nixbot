@@ -72,14 +72,32 @@ class ProcessGroup:
         )
         return cls(proc)
 
+    def _signal(self, sig: signal.Signals) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.proc.pid, sig)
+
     async def reap(self) -> None:
         """SIGKILL the whole group if still running, then reap the
         child so no zombie is left behind. The group may already be
         gone when the kill races the leader's exit."""
         if self.proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self.proc.pid, signal.SIGKILL)
+            self._signal(signal.SIGKILL)
             await self.proc.wait()
+
+    async def terminate(self, grace: float) -> None:
+        """SIGTERM the whole group once, and SIGKILL what is left of it
+        after `grace` seconds. The caller must keep reading the output:
+        a full pipe blocks the child. When this is cancelled, the
+        SIGKILL comes at once."""
+        self._signal(signal.SIGTERM)
+        try:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.proc.wait(), grace)
+        finally:
+            # Not reap(): children can outlive the leader and hold the
+            # output open.
+            self._signal(signal.SIGKILL)
+        await self.proc.wait()
 
 
 async def _pump(
