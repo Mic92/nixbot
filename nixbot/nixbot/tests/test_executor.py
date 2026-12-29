@@ -328,6 +328,14 @@ case "$(cat "$control" 2>/dev/null)" in
   transient) echo ok; exit 0 ;;
   hang) sleep 60 ;;
   hangpid) echo $$ > {tmp_path}/pid; sleep 60 ;;
+  polite)
+    trap 'echo term >> {tmp_path}/signals; seq 100000; echo goodbye; exit 1' TERM
+    echo $$ > {tmp_path}/pid
+    while :; do sleep 0.05; done ;;
+  stubborn)
+    trap 'echo term >> {tmp_path}/signals' TERM
+    echo $$ > {tmp_path}/pid
+    while :; do sleep 0.05; done ;;
   racepid) echo $$ > {tmp_path}/pid; echo ok ;;
   events) cat {tmp_path}/events ;;
   *) echo ok; exit 0 ;;
@@ -477,6 +485,79 @@ async def test_executor_hard_cancel_kills_process_group(
     else:
         os.kill(pid, 9)  # do not leak it past the test
         pytest.fail("nix process leaked after hard cancel")
+
+
+async def _wait_for_file(path: Path) -> None:
+    async with asyncio.timeout(5):
+        while not path.exists() or not path.read_text().strip():  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_executor_cancel_lets_nix_end_itself(
+    tmp_path: Path, fake_nix: Path, *, timed_out: bool
+) -> None:
+    # The last output is larger than a pipe: it must be read meanwhile.
+    fake_nix.write_text("polite")
+    cancel_event = asyncio.Event()
+    build = asyncio.create_task(
+        run_build(
+            tmp_path,
+            BuildSettings(log_dir=tmp_path, timeout=1 if timed_out else 60),
+            cancel_event,
+        )
+    )
+    await _wait_for_file(tmp_path / "pid")
+    if not timed_out:
+        cancel_event.set()
+    outcome, log = await asyncio.wait_for(build, timeout=5)
+
+    assert outcome == (BuildOutcome.failure if timed_out else BuildOutcome.cancelled)
+    assert b"goodbye" in log
+    assert (b"timed out" in log) == timed_out
+    assert (tmp_path / "signals").read_text() == "term\n"
+
+
+async def test_executor_cancel_kills_nix_that_ignores_sigterm(
+    tmp_path: Path, fake_nix: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(executor_mod, "CANCEL_GRACE", 0.5)
+    fake_nix.write_text("stubborn")
+    cancel_event = asyncio.Event()
+    build = asyncio.create_task(run_build(tmp_path, cancel_event=cancel_event))
+    await _wait_for_file(tmp_path / "pid")
+    cancel_event.set()
+    await _wait_for_file(tmp_path / "signals")
+    assert not build.done()
+    outcome, _ = await asyncio.wait_for(build, timeout=5)
+
+    assert outcome == BuildOutcome.cancelled
+    assert (tmp_path / "signals").read_text() == "term\n"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+@pytest.mark.parametrize("cancelled_before", [False, True])
+async def test_executor_stop_kills_at_once(
+    tmp_path: Path, fake_nix: Path, *, cancelled_before: bool
+) -> None:
+    """A stop of the service sends no SIGTERM of its own, and does not
+    wait for the grace of a cancel that runs."""
+    fake_nix.write_text("stubborn")
+    cancel_event = asyncio.Event()
+    build = asyncio.create_task(run_build(tmp_path, cancel_event=cancel_event))
+    await _wait_for_file(tmp_path / "pid")
+    if cancelled_before:
+        cancel_event.set()
+        await _wait_for_file(tmp_path / "signals")
+    build.cancel()
+    done, _ = await asyncio.wait({build}, timeout=2)
+
+    assert done
+    assert build.cancelled()
+    assert (tmp_path / "signals").exists() == cancelled_before
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
 
 
 async def test_executor_cancel_suppresses_retry(tmp_path: Path, fake_nix: Path) -> None:

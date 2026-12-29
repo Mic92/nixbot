@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import time
 from typing import TYPE_CHECKING
 
@@ -77,4 +78,36 @@ async def test_reap_on_task_cancel(tmp_path: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
 
+    _assert_dead(int(pidfile.read_text()))
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_terminate_kills_children_that_outlive_the_leader(
+    tmp_path: Path, *, cancelled: bool
+) -> None:
+    # The leader ends at SIGTERM. Its child ignores the signal and holds
+    # the output open, so a reader would wait for it.
+    pidfile = tmp_path / "pid"
+    child = f"trap '' TERM; echo $$ > {pidfile}; while :; do sleep 0.05; done"
+    group = await ProcessGroup.start(
+        ["sh", "-c", 'sh -c "$1" & wait', "sh", child],
+        cwd=tmp_path,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    assert group.proc.stdout is not None
+    while not pidfile.exists() or not pidfile.read_text().strip():  # noqa: ASYNC110
+        await asyncio.sleep(0.01)
+
+    if cancelled:
+        task = asyncio.create_task(group.terminate(60))
+        while group.proc.returncode is None:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await group.terminate(0.2)
+
+    assert group.proc.returncode == -signal.SIGTERM
+    assert await asyncio.wait_for(group.proc.stdout.read(), timeout=5) == b""
     _assert_dead(int(pidfile.read_text()))

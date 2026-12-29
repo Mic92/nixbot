@@ -68,6 +68,10 @@ RECENT_BUFFER_SIZE = 4096
 # per output line would make "compressed" logs larger than plaintext.
 FRAME_FLUSH_THRESHOLD = 64 * 1024
 
+# Seconds for a cancelled `nix build` to tell a remote store that nobody
+# wants the build. The store cannot tell a killed client from a lost one.
+CANCEL_GRACE = 10
+
 
 # Log path is derived, not stored. Attribute names come from untrusted
 # flakes: percent-encode so a log cannot escape its build directory.
@@ -949,7 +953,7 @@ class NixBuildExecutor:
             )
             timed_out = not done
             if wait_task not in done:  # cancel requested or timeout
-                await group.reap()
+                await group.terminate(CANCEL_GRACE)
             await pump_task
             if timed_out:
                 await log_writer.write(
@@ -983,7 +987,9 @@ class NixBuildExecutor:
             if proc.returncode is None:
                 # Hard cancel of the surrounding task: the nix process
                 # group must not outlive the build (cancel_event covers
-                # only the cooperative path).
+                # only the cooperative path). No SIGTERM here: this is
+                # also the stop of the service, which resumes the build
+                # at the next start, so a remote store must keep it.
                 pump_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pump_task
