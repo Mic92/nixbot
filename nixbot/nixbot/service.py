@@ -539,19 +539,22 @@ class CIService:
         await self._restart(build_id, attr=attr)
 
     async def _restart(self, build_id: int, *, attr: str | None) -> None:
-        # Cancel a live run. The work item resets once it released the build.
         cancel = (
             self.orchestrator.cancel_events.get(build_id)
             if attr is None
             else self.orchestrator.attr_cancel_events.get((build_id, attr))
         )
-        if cancel is not None:
-            cancel.set()
         await self.enqueue_work(
             "rerun",
             f"build-{build_id}",
             {"build_id": build_id, "restart": True, "attr": attr},
         )
+        # Cancel a live run or attribute. The item is queued before: the run
+        # looks for restarts a last time when its last attribute ends.
+        if cancel is not None:
+            cancel.set()
+        if attr is not None:
+            self.orchestrator.wake_run(build_id)
 
     async def restart_effects(
         self,

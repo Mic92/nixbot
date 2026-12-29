@@ -2,7 +2,8 @@
 pending attributes from stored eval results, falling back to
 re-evaluation, and effects-only restarts. A build's rows have a single
 writer, so restart resets happen here once the previous run released
-the build, never from the request handler.
+the build, or in the live run that takes over an attribute restart
+(build_run.py), never from the request handler.
 """
 
 from __future__ import annotations
@@ -80,7 +81,8 @@ async def rerun(
     reset the build (or one attribute) to pending."""
     o = s.orchestrator
     # Single writer: never reset or rerun under a live run.
-    await o.wait_idle(build_id)
+    if not await o.wait_idle(build_id, attr):
+        return
     build = await builds_q.get_build(o.pool, id_=build_id)
     if build is None:
         return

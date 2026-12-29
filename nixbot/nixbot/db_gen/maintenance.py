@@ -11,6 +11,7 @@ __all__: collections.abc.Sequence[str] = (
     "CleanupOldRowsRow",
     "FailInterruptedEffectsRow",
     "QueryResults",
+    "QueuedAttributeRestartsRow",
     "SucceededAttributeOutputsRow",
     "all_build_ids",
     "attribute_known",
@@ -31,10 +32,12 @@ __all__: collections.abc.Sequence[str] = (
     "fail_interrupted_effects",
     "find_unfinished_builds",
     "project_has_builds",
+    "queued_attribute_restarts",
     "reset_build_for_restart",
     "running_build_ids",
     "succeeded_attribute_outputs",
     "supersede_pending_changes",
+    "take_attribute_restarts",
 )
 
 import dataclasses
@@ -52,6 +55,14 @@ if typing.TYPE_CHECKING:
     type ConnectionLike = asyncpg.Connection[asyncpg.Record] | asyncpg.pool.PoolConnectionProxy[asyncpg.Record]
 
 from nixbot.db_gen import models
+
+
+@dataclasses.dataclass()
+class QueuedAttributeRestartsRow:
+    attr: str
+    system: str | None
+    drv_path: str | None
+    outputs: str | None
 
 
 @dataclasses.dataclass()
@@ -121,6 +132,48 @@ WITH cleared_failures AS (
 UPDATE builds SET status = 'pending', error = NULL,
     eval_warnings = NULL, started_at = NULL, finished_at = NULL
 WHERE builds.id = $1::bigint
+"""
+
+QUEUED_ATTRIBUTE_RESTARTS: typing.Final[str] = """-- name: QueuedAttributeRestarts :many
+SELECT a.attr, a.system, a.drv_path, a.outputs
+FROM builds b JOIN build_attributes a ON a.build_id = b.id
+WHERE b.id = $1::bigint AND b.eval_completed
+  AND a.drv_path IS NOT NULL
+  AND (a.attr = $2::text OR a.attr IN (
+    SELECT w.payload->>'attr' FROM work_queue w
+    WHERE w.kind = 'rerun' AND w.status = 'pending'
+      AND (w.payload->>'build_id')::bigint = $1::bigint
+      AND NOT EXISTS (
+        SELECT 1 FROM work_queue o
+        WHERE o.dedup_key = w.dedup_key AND o.status = 'pending'
+          AND o.payload->>'attr' IS NULL
+          AND (o.created_at, o.id) < (w.created_at, w.id)
+      )
+  ))
+"""
+
+TAKE_ATTRIBUTE_RESTARTS: typing.Final[str] = """-- name: TakeAttributeRestarts :many
+WITH taken AS (
+    UPDATE work_queue SET status = 'done', finished_at = now()
+    WHERE kind = 'rerun' AND status = 'pending'
+      AND (payload->>'build_id')::bigint = $1::bigint
+      AND payload->>'attr' = ANY($2::text[])
+    RETURNING payload->>'attr' AS attr
+), reset_attrs AS (
+    UPDATE build_attributes SET status = 'pending', error = NULL,
+        started_at = NULL, finished_at = NULL, log_size = 0,
+        log_truncated = FALSE
+    WHERE build_id = $1::bigint
+      AND attr = ANY($2::text[])
+      AND (attr = $3::text OR attr IN (SELECT taken.attr FROM taken))
+    RETURNING build_attributes.attr, build_attributes.drv_path
+), cleared_failures AS (
+    DELETE FROM failed_builds WHERE project_id =
+        (SELECT project_id FROM builds
+         WHERE builds.id = $1::bigint)
+    AND derivation IN (SELECT reset_attrs.drv_path FROM reset_attrs)
+)
+SELECT reset_attrs.attr FROM reset_attrs
 """
 
 DROP_EFFECTS_FOR_RERUN: typing.Final[str] = """-- name: DropEffectsForRerun :exec
@@ -377,6 +430,17 @@ async def attribute_known(conn: ConnectionLike, *, build_id: int, attr: str) -> 
 
 async def reset_build_for_restart(conn: ConnectionLike, *, build_id: int, attr: str | None) -> None:
     await conn.execute(RESET_BUILD_FOR_RESTART, build_id, attr)
+
+
+def queued_attribute_restarts(conn: ConnectionLike, *, build_id: int, waiting: str | None) -> QueryResults[QueuedAttributeRestartsRow]:
+    def _decode_hook(row: asyncpg.Record) -> QueuedAttributeRestartsRow:
+        return QueuedAttributeRestartsRow(attr=row[0], system=row[1], drv_path=row[2], outputs=row[3])
+
+    return QueryResults(conn, QUEUED_ATTRIBUTE_RESTARTS, _decode_hook, build_id, waiting)
+
+
+def take_attribute_restarts(conn: ConnectionLike, *, build_id: int, attrs: collections.abc.Sequence[str], waiting: str | None) -> QueryResults[str]:
+    return QueryResults(conn, TAKE_ATTRIBUTE_RESTARTS, operator.itemgetter(0), build_id, attrs, waiting)
 
 
 async def drop_effects_for_rerun(conn: ConnectionLike, *, build_id: int, names: collections.abc.Sequence[str] | None) -> None:

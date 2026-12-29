@@ -23,6 +23,7 @@ from .build_scheduler import (
     AttributeStatus,
     BuildOutcome,
     JobScheduler,
+    ScheduleResult,
     outcome_status,
 )
 from .db import BuildStatus
@@ -114,6 +115,24 @@ async def commit_eval_result(
     )
 
 
+def _stored_job(
+    row: q.EvalJobRowsRow | mq.QueuedAttributeRestartsRow, drv_path: str
+) -> NixEvalJobSuccess:
+    """Without the dependency closure, like the crash-recovery rerun path."""
+    outputs = json.loads(row.outputs) if row.outputs else {}
+    return NixEvalJobSuccess(
+        attr=row.attr,
+        attr_path=row.attr.split("."),
+        cache_status=CacheStatus.not_built,
+        needed_builds=[],
+        needed_substitutes=[],
+        drv_path=drv_path,
+        name=row.attr,
+        outputs=outputs or {"out": None},
+        system=row.system or "",
+    )
+
+
 async def get_eval_jobs(
     pool: asyncpg.Pool, build_id: int
 ) -> list[NixEvalJobSuccess] | None:
@@ -126,20 +145,7 @@ async def get_eval_jobs(
     for row in rows:
         if not row.drv_path:
             return None
-        outputs = json.loads(row.outputs) if row.outputs else {}
-        jobs.append(
-            NixEvalJobSuccess(
-                attr=row.attr,
-                attr_path=row.attr.split("."),
-                cache_status=CacheStatus.not_built,
-                needed_builds=[],
-                needed_substitutes=[],
-                drv_path=row.drv_path,
-                name=row.attr,
-                outputs=outputs or {"out": None},
-                system=row.system or "",
-            )
-        )
+        jobs.append(_stored_job(row, row.drv_path))
     return jobs
 
 
@@ -459,6 +465,8 @@ async def _run_build_inner(
                 )
         await db.set_build_status(o.pool, build.id_, BuildStatus.BUILDING)
         await _record_eval_success(o, event, build, eval_result, live_warnings)
+        # From here on the run can build restarts from the stored evaluation.
+        o.wake_run(build.id_)
 
         # Re-send the complete eval result: the scheduler dedupes
         # by attr, so this only schedules jobs a streamed batch
@@ -533,6 +541,125 @@ async def _try_reuse_eval(
     return True
 
 
+class _JoiningRestarts:
+    """Builds attributes whose restart is queued while a run is live next
+    to the run's other attributes. The run stays the only writer of the
+    build's rows, and the build settles once, after the last of them."""
+
+    def __init__(
+        self,
+        o: Orchestrator,
+        event: ChangeEvent,
+        build: BuildRecord,
+        cancel_event: asyncio.Event,
+    ) -> None:
+        self.o = o
+        self.event = event
+        self.build = build
+        self.cancel_event = cancel_event
+        # Latest result of each attribute.
+        self.results: dict[str, AttributeResult] = {}
+        # Attributes given to a scheduler. None: every one, because the
+        # evaluation feeds it.
+        self.scheduled: set[str] | None = None
+        # Attributes to restart once their scheduler settled them.
+        self.held: set[str] = set()
+        self.wakeup = asyncio.Event()
+
+    def settled(self, result: AttributeResult) -> None:
+        self.results[result.attr] = result
+        if result.attr in self.held:
+            self.wakeup.set()
+
+    async def run(
+        self,
+        scheduler: JobScheduler,
+        jobs: Sequence[NixEvalJob] | asyncio.Queue[list[NixEvalJob] | None],
+        restart_scheduler: JobScheduler,
+    ) -> ScheduleResult:
+        if isinstance(jobs, asyncio.Queue):
+            first = scheduler.run_incremental(jobs)
+        else:
+            self.scheduled = {job.attr for job in jobs}
+            first = scheduler.run(list(jobs))
+        running = {asyncio.create_task(first)}
+        self.o.restart_wakeups[self.build.id_] = self.wakeup
+        try:
+            while True:
+                self.wakeup.clear()
+                restarted = await self._take()
+                if restarted:
+                    running.add(
+                        asyncio.create_task(restart_scheduler.run(list(restarted)))
+                    )
+                for job in restarted:
+                    await self.o.reporter.build_restarted(
+                        self.event, self.build, job.attr
+                    )
+                if not running:
+                    return ScheduleResult(list(self.results.values()))
+                running -= await self._wait_for_change(running)
+        finally:
+            self.o.restart_wakeups.pop(self.build.id_, None)
+            await _reap(*running)
+
+    async def _wait_for_change(
+        self, running: set[asyncio.Task[ScheduleResult]]
+    ) -> set[asyncio.Task[ScheduleResult]]:
+        """Return the finished schedulers, or none on a wakeup."""
+        wakeup = asyncio.create_task(self.wakeup.wait())
+        try:
+            await asyncio.wait({wakeup, *running}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            wakeup.cancel()
+        finished = {task for task in running if task.done()}
+        for task in finished:
+            task.result()
+        return finished
+
+    async def _take(self) -> list[NixEvalJobSuccess]:
+        """Reset the attributes whose queued restart can build from the
+        stored evaluation. The others stay queued and run after this run,
+        like all restarts of a cancelled one."""
+        if self.cancel_event.is_set():
+            return []
+        o, build_id = self.o, self.build.id_
+        waiting = o.waiting_restarts.get(build_id)
+        rows = await mq.queued_attribute_restarts(
+            o.pool, build_id=build_id, waiting=waiting
+        )
+        self.held = {
+            row.attr
+            for row in rows
+            if row.attr not in self.results
+            and (self.scheduled is None or row.attr in self.scheduled)
+        }
+        jobs = {
+            row.attr: _stored_job(row, row.drv_path)
+            for row in rows
+            if row.drv_path
+            and row.attr not in self.held
+            and row.system in o.config.build_systems
+        }
+        if not jobs:
+            return []
+        valid = await o.check_store_paths([job.drv_path for job in jobs.values()])
+        taken = await mq.take_attribute_restarts(
+            o.pool,
+            build_id=build_id,
+            attrs=[attr for attr, job in jobs.items() if job.drv_path in valid],
+            waiting=waiting,
+        )
+        for attr in taken:
+            self.results.pop(attr, None)
+            if self.scheduled is not None:
+                self.scheduled.add(attr)
+            await o.reset_build_logs(build_id, attr)
+        if waiting in taken:
+            o.restart_taken(build_id)
+        return [jobs[attr] for attr in taken]
+
+
 async def build_attributes(  # noqa: PLR0913
     o: Orchestrator,
     event: ChangeEvent,
@@ -549,29 +676,39 @@ async def build_attributes(  # noqa: PLR0913
     ongoing evaluation. Returns the aggregated build status."""
     cancel_event = o.cancel_events.setdefault(build.id_, asyncio.Event())
 
+    restarts = _JoiningRestarts(o, event, build, cancel_event)
+
     async def record_early(result: AttributeResult) -> None:
         """Persist skips and dependency failures as they happen;
         otherwise they stay pending until the whole build ends."""
         await db.complete_attribute(o.pool, build.id_, result, if_unfinished=True)
+        restarts.settled(result)
 
     failed_build_cache: FailedBuildCache | None = (
         o.failed_build_cache(build.project_id)
         if o.failed_build_cache is not None and o.config.cache_failed_builds
         else None
     )
-    if failed_build_cache is not None and not cache_failures:
-        failed_build_cache = _ReadOnlyFailedBuildCache(failed_build_cache)
-    scheduler = JobScheduler(
-        _OrchestratorExecutor(o, event, build, worktree_path, cancel_event),
-        o.config.build_systems,
-        failed_build_cache=failed_build_cache,
-        build_url=f"{o.config.url}/repos/{event.repo.forge}/{event.repo.name}/builds/{build.number}",
-        on_result=record_early,
+    read_only_cache = (
+        _ReadOnlyFailedBuildCache(failed_build_cache)
+        if failed_build_cache is not None
+        else None
     )
-    if isinstance(jobs, asyncio.Queue):
-        schedule_result = await scheduler.run_incremental(jobs)
-    else:
-        schedule_result = await scheduler.run(list(jobs))
+
+    def scheduler(cache: FailedBuildCache | None) -> JobScheduler:
+        return JobScheduler(
+            _OrchestratorExecutor(o, event, build, worktree_path, cancel_event),
+            o.config.build_systems,
+            failed_build_cache=cache,
+            build_url=f"{o.config.url}/repos/{event.repo.forge}/{event.repo.name}/builds/{build.number}",
+            on_result=record_early,
+        )
+
+    schedule_result = await restarts.run(
+        scheduler(failed_build_cache if cache_failures else read_only_cache),
+        jobs,
+        scheduler(read_only_cache),
+    )
 
     # Persist results the executor adapter didn't already write
     # (failed_eval, dependency_failed, cached_failure, skips).

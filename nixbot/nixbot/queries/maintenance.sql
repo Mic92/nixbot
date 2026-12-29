@@ -44,6 +44,54 @@ UPDATE builds SET status = 'pending', error = NULL,
     eval_warnings = NULL, started_at = NULL, finished_at = NULL
 WHERE builds.id = sqlc.arg(build_id)::bigint;
 
+-- name: QueuedAttributeRestarts :many
+-- Attribute restarts the live run of a build can take over: the queued
+-- ones, and the claimed one that waits for the run (`waiting`). Not
+-- those queued after other work for the build, the key stays FIFO.
+-- An attribute without a derivation needs a new evaluation.
+SELECT a.attr, a.system, a.drv_path, a.outputs
+FROM builds b JOIN build_attributes a ON a.build_id = b.id
+WHERE b.id = sqlc.arg(build_id)::bigint AND b.eval_completed
+  AND a.drv_path IS NOT NULL
+  AND (a.attr = sqlc.narg(waiting)::text OR a.attr IN (
+    SELECT w.payload->>'attr' FROM work_queue w
+    WHERE w.kind = 'rerun' AND w.status = 'pending'
+      AND (w.payload->>'build_id')::bigint = sqlc.arg(build_id)::bigint
+      AND NOT EXISTS (
+        SELECT 1 FROM work_queue o
+        WHERE o.dedup_key = w.dedup_key AND o.status = 'pending'
+          AND o.payload->>'attr' IS NULL
+          AND (o.created_at, o.id) < (w.created_at, w.id)
+      )
+  ));
+
+-- name: TakeAttributeRestarts :many
+-- ResetBuildForRestart for a live run: only the attribute rows, the
+-- build keeps running. Settles the queued items in the same statement,
+-- so a crash leaves either the item or a pending row to resume. An item
+-- the dispatcher claimed in the meantime is not taken.
+WITH taken AS (
+    UPDATE work_queue SET status = 'done', finished_at = now()
+    WHERE kind = 'rerun' AND status = 'pending'
+      AND (payload->>'build_id')::bigint = sqlc.arg(build_id)::bigint
+      AND payload->>'attr' = ANY(sqlc.arg(attrs)::text[])
+    RETURNING payload->>'attr' AS attr
+), reset_attrs AS (
+    UPDATE build_attributes SET status = 'pending', error = NULL,
+        started_at = NULL, finished_at = NULL, log_size = 0,
+        log_truncated = FALSE
+    WHERE build_id = sqlc.arg(build_id)::bigint
+      AND attr = ANY(sqlc.arg(attrs)::text[])
+      AND (attr = sqlc.narg(waiting)::text OR attr IN (SELECT taken.attr FROM taken))
+    RETURNING build_attributes.attr, build_attributes.drv_path
+), cleared_failures AS (
+    DELETE FROM failed_builds WHERE project_id =
+        (SELECT project_id FROM builds
+         WHERE builds.id = sqlc.arg(build_id)::bigint)
+    AND derivation IN (SELECT reset_attrs.drv_path FROM reset_attrs)
+)
+SELECT reset_attrs.attr FROM reset_attrs;
+
 -- name: DropEffectsForRerun :exec
 -- Drop the started-flag, the named onPush rows (NULL = all build-owned
 -- rows) and their queued items in one statement so a crash in between

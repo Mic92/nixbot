@@ -165,7 +165,11 @@ class Orchestrator:
     linked_events: dict[int, list[ChangeEvent]] = field(default_factory=dict)
     # Caps concurrent evaluations to bound memory use.
     eval_slots: asyncio.Semaphore = field(init=False)
-    # Pulsed on every release_run().
+    # build id -> set to make the live run look for queued restarts.
+    restart_wakeups: dict[int, asyncio.Event] = field(default_factory=dict)
+    # build id -> attribute whose claimed restart waits in wait_idle().
+    waiting_restarts: dict[int, str] = field(default_factory=dict)
+    # Pulsed on every release_run() and restart_taken().
     _run_released: asyncio.Event = field(default_factory=asyncio.Event)
 
     def __post_init__(self) -> None:
@@ -173,13 +177,35 @@ class Orchestrator:
 
     def release_run(self, build_id: int) -> None:
         self.cancel_events.pop(build_id, None)
+        self._pulse_released()
+
+    def _pulse_released(self) -> None:
         released, self._run_released = self._run_released, asyncio.Event()
         released.set()
 
-    async def wait_idle(self, build_id: int) -> None:
-        """Return once no run owns build_id (holds its cancel_events slot)."""
+    def wake_run(self, build_id: int) -> None:
+        wakeup = self.restart_wakeups.get(build_id)
+        if wakeup is not None:
+            wakeup.set()
+
+    def restart_taken(self, build_id: int) -> None:
+        """The live run took over the restart in waiting_restarts."""
+        self.waiting_restarts.pop(build_id, None)
+        self._pulse_released()
+
+    async def wait_idle(self, build_id: int, attr: str | None = None) -> bool:
+        """Return True once no run owns build_id (holds its cancel_events
+        slot). With attr, offer its restart to the live run meanwhile and
+        return False once that run took it over."""
+        if attr is not None and build_id in self.cancel_events:
+            self.waiting_restarts[build_id] = attr
+            self.wake_run(build_id)
         while build_id in self.cancel_events:
             await self._run_released.wait()
+            if attr is not None and build_id not in self.waiting_restarts:
+                return False
+        self.waiting_restarts.pop(build_id, None)
+        return True
 
     def _log_dir(self, build_id: int) -> Path:
         return build_log_dir(self.config.state_dir, build_id)
