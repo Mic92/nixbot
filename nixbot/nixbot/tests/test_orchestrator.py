@@ -134,6 +134,8 @@ class FakeExecutor:
         self.stores.append(store)
         if on_start is not None and not await on_start():
             return BuildOutcome.cancelled
+        if cancel_event is not None and cancel_event.is_set():
+            return BuildOutcome.cancelled
         self.built.append(job.attr)
         self.started.set()
         if self.gate is not None:
@@ -1074,6 +1076,68 @@ async def test_stale_event_does_not_supersede_newer_build(
     build = await task
     assert build is not None
     assert await build_status(pool, build.id_) == BuildStatus.SUCCEEDED
+
+
+async def test_newest_rerun_supersedes_older_one(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    executor = FakeExecutor()
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), executor, "rerun-order"
+    )
+    builds = []
+    for name in ("order-old", "order-new"):
+        build = await orchestrator.handle_change_event(
+            ChangeEvent(
+                repo=project, branch="main", commit_sha=add_commit(upstream, name)
+            )
+        )
+        assert build is not None
+        await orchestrator.reset_build_for_restart(build.id_, None)
+        builds.append(build)
+    old, new = builds
+
+    executor.gate = asyncio.Event()
+    executor.started.clear()
+    old_run = asyncio.create_task(
+        orchestrator.rerun_pending_attributes(project, old, [mk_job("a")])
+    )
+    await wait_started(executor.started, old_run)
+    superseded = orchestrator.cancel_events[old.id_]
+    new_run = asyncio.create_task(
+        orchestrator.rerun_pending_attributes(project, new, [mk_job("a")])
+    )
+    await wait_started(superseded, new_run)
+    executor.gate.set()
+    await asyncio.gather(old_run, new_run)
+    assert await build_status(pool, new.id_) == BuildStatus.SUCCEEDED
+
+
+async def test_rerun_ignores_newer_build_without_a_run(
+    pool: asyncpg.Pool, make_env: EnvFactory, upstream: Path
+) -> None:
+    """A redelivered push tracks a build that awaits crash recovery. It
+    must not block reruns of older builds."""
+    orchestrator, _, project = await make_env(
+        FakeEvalRunner([mk_job("a")]), FakeExecutor(), "rerun-tracked"
+    )
+
+    async def push(sha: str) -> BuildRecord:
+        build = await orchestrator.handle_change_event(
+            ChangeEvent(repo=project, branch="main", commit_sha=sha)
+        )
+        assert build is not None
+        return build
+
+    old = await push(add_commit(upstream, "tracked-old"))
+    new_sha = add_commit(upstream, "tracked-new")
+    new = await push(new_sha)
+    for build in (old, new):
+        await orchestrator.reset_build_for_restart(build.id_, None)
+    await push(new_sha)
+
+    await orchestrator.rerun_pending_attributes(project, old, [mk_job("a")])
+    assert await build_status(pool, old.id_) == BuildStatus.SUCCEEDED
 
 
 async def test_eval_failure_cleans_cancel_events(

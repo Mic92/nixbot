@@ -17,6 +17,7 @@ import pytest
 
 from nixbot import restart_dispatch
 from nixbot.bootstrap import _startup, build_service, run_service
+from nixbot.build_scheduler import BuildOutcome
 from nixbot.config import (
     PrApprovalConfig,
     PullBasedConfig,
@@ -25,7 +26,7 @@ from nixbot.config import (
 )
 from nixbot.db_gen import approvals as approvals_q
 from nixbot.db_gen import builds as builds_q
-from nixbot.events import BuildResult, NullStatusReporter
+from nixbot.events import BuildResult, ChangeEvent, NullStatusReporter
 from nixbot.forge import DiscoveredRepo
 from nixbot.schedule_runner import scheduled_worktree_id
 from nixbot.schedules import DueEffect, ScheduleWhen
@@ -35,6 +36,7 @@ from nixbot.work_queue import MAX_WORK_ATTEMPTS
 
 from .support import (
     FakeGitlab,
+    attribute_statuses,
     git,
     insert_build,
     insert_project,
@@ -892,6 +894,87 @@ async def test_restart_attribute_while_build_running(
     assert (attr["status"], attr["started_at"] is not None) == ("succeeded", True)
     # 'a' ran in the original run and again for the restart.
     assert sorted(executor.built) == ["a", "a", "b"]
+
+
+@pytest.mark.parametrize("pr_number", [7, None], ids=["pr", "branch"])
+@pytest.mark.parametrize("attrs", [["a", "b"], [None]], ids=["attrs", "whole"])
+async def test_queued_restart_does_not_cancel_newer_build(
+    service: CIService,
+    upstream: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pr_number: int | None,
+    attrs: list[str | None],
+) -> None:
+    """Restarts of one build run one after the other. Those still queued
+    when new content is pushed must not cancel the build of it."""
+    from nixbot.repos import repo_info  # noqa: PLC0415
+
+    from .test_orchestrator import (  # noqa: PLC0415
+        FakeEvalRunner,
+        FakeExecutor,
+        add_commit,
+        build_status,
+    )
+
+    async def all_valid(paths: list[str]) -> set[str]:
+        return set(paths)
+
+    monkeypatch.setattr("nixbot.restart_dispatch.check_store_paths", all_valid)
+
+    pool = service.pool
+    project = await service.repo_store.by_id(await seed_project(pool, str(upstream)))
+    assert project is not None
+    jobs = [mk_job("a"), mk_job("b")]
+    executor = FakeExecutor(
+        outcomes={"a": BuildOutcome.failure, "b": BuildOutcome.failure}
+    )
+    orchestrator = service.orchestrator
+    orchestrator.executor = executor
+    orchestrator.eval_runner = FakeEvalRunner(jobs)
+
+    async def no_gcroot(*_args: Any) -> None:
+        pass
+
+    orchestrator.register_gcroot = no_gcroot
+
+    def push(name: str) -> ChangeEvent:
+        sha = add_commit(upstream, name)
+        git(upstream, "update-ref", "refs/pull/7/head", sha)
+        return ChangeEvent(
+            repo=repo_info(project),
+            branch="main",
+            commit_sha=sha,
+            pr_number=pr_number,
+        )
+
+    old = await orchestrator.handle_change_event(push("old"))
+    assert old is not None
+    assert await build_status(pool, old.id_) == "failed"
+    for attr in attrs:
+        if attr is None:
+            await service.restart_build(old.id_)
+        else:
+            await service.restart_attribute(old.id_, attr)
+
+    # Force-pushed: the old commit is no ancestor of the new one.
+    git(upstream, "reset", "--hard", "HEAD~")
+    executor.outcomes.clear()
+    eval_runner = FakeEvalRunner(jobs, block=asyncio.Event())
+    orchestrator.eval_runner = eval_runner
+    run = asyncio.create_task(orchestrator.handle_change_event(push("new")))
+    await wait_started(eval_runner.started, run)
+    await service.drain_work()
+    assert eval_runner.block is not None
+    eval_runner.block.set()
+    new = await run
+
+    assert new is not None
+    assert await build_status(pool, new.id_) == "succeeded"
+    assert await build_status(pool, old.id_) == "cancelled"
+    assert await attribute_statuses(pool, old.id_) == {
+        "a": "cancelled",
+        "b": "cancelled",
+    }
 
 
 # --- cancel of a non-running build ---------------------------------------
